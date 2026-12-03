@@ -181,6 +181,15 @@ def test_recording_is_recognized_after_input_ends_without_login(recorder):
     assert recorder.state.login_status == LoginStatus.NOT_LOGGED_IN
 
 
+def test_text_invented_after_the_end_of_text_token_is_dropped(recorder):
+    recorder.recognizer.texts = [
+        "这。<|endoftext|>Human Rights Watch（人权观察）是美国一家独立的国际人权组织。"
+    ]
+    record(recorder, tone(1))
+
+    recorder.manager.on_paste.assert_called_once_with("这。")
+
+
 def test_model_loads_once_for_later_recordings(recorder):
     recorder.recognizer.texts = ["第一次", "第二次"]
     record(recorder, tone(1))

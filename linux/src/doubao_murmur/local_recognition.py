@@ -11,6 +11,7 @@ from __future__ import annotations
 import array
 import logging
 import os
+import re
 import threading
 import time
 import unicodedata
@@ -61,6 +62,9 @@ _FRAME_BYTES = AUDIO_SAMPLE_RATE // 10 * 2  # 100 ms of PCM16
 _PAUSE_FRAMES = 3  # frames on each side of a cut, i.e. a 700 ms window
 _CHUNK_BYTES = CHUNK_SECONDS * 10 * _FRAME_BYTES
 _RECENT_BYTES = 15 * _FRAME_BYTES  # previews wait while the last 1.5 s has no speech
+# After a pause in a real recording the decoder wrote "<|endoftext|>" and kept
+# going with an invented sentence. Nothing after a special token is speech.
+_SPECIAL_TOKEN = re.compile(r"<\|[^|]*\|>")
 
 
 def models_dir() -> Path:
@@ -224,7 +228,7 @@ class LocalEngine:
         stream = self._recognizer.create_stream()
         stream.accept_waveform(AUDIO_SAMPLE_RATE, _floats(pcm))
         self._recognizer.decode_stream(stream)
-        return stream.result.text.strip()
+        return _SPECIAL_TOKEN.split(stream.result.text, maxsplit=1)[0].strip()
 
     def close(self) -> None:
         """Cancel queued work; a running chunk finishes on the engine thread."""
