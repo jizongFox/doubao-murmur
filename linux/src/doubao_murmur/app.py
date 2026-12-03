@@ -21,6 +21,7 @@ from doubao_murmur.config import (
     save_settings,
 )
 from doubao_murmur.doubao_recognition import DoubaoRecognitionSession
+from doubao_murmur.gpu_recognition import GpuEngine
 from doubao_murmur.hotkey.evdev_listener import EvdevListener
 from doubao_murmur.hotkey.manager import HotkeyManager
 from doubao_murmur.hotkey.x11_listener import X11KeyListener
@@ -61,6 +62,7 @@ class DoubaoMurmurApp(Gtk.Application):
         self.keyboard: KeyboardWindow | None = None
         self.text_delivery: TextDelivery | None = None
         qwen, streaming = LocalModel(QwenEngine), LocalModel(StreamingEngine)
+        gpu = LocalModel(GpuEngine)
         # The only list of recognition backends; the first is the fallback.
         self.backends = (
             RecognitionBackend(
@@ -74,6 +76,10 @@ class DoubaoMurmurApp(Gtk.Application):
             RecognitionBackend(
                 "streaming", "本地流式识别：Zipformer（更快，离线）",
                 streaming.create_session, streaming.release,
+            ),
+            RecognitionBackend(
+                "gpu", "GPU 流式识别：千问 Qwen3-ASR 1.7B（最准，需 NVIDIA 显卡）",
+                gpu.create_session, gpu.release,
             ),
         )
         self._setup_done = False

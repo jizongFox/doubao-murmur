@@ -78,6 +78,7 @@ _FAULT_TEXT = {
     SessionFault.AUTH: "登录已失效，请重新登录",
     SessionFault.RECOGNITION: "语音识别失败，请重试",
     SessionFault.LOCAL_UNAVAILABLE: "本地识别不可用，请检查 sherpa-onnx 和模型文件",
+    SessionFault.GPU_UNAVAILABLE: "GPU 识别服务未运行或仍在加载（doubao-murmur-gpu）",
     SessionFault.NO_TEXT: "未收到识别文字，请检查麦克风或重试",
 }
 

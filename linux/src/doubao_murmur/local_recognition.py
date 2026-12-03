@@ -13,7 +13,6 @@ import logging
 import os
 import threading
 import time
-import unicodedata
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
@@ -43,15 +42,12 @@ def floats(pcm: bytes) -> array.array:
     return array.array("f", [s / 32768 for s in samples(pcm)])
 
 
-def join_text(left: str, right: str) -> str:
-    """Join transcripts with a space unless a CJK character meets it."""
-    if not left or not right:
-        return left or right
-    wide = ("W", "F")
-    if (unicodedata.east_asian_width(left[-1]) in wide
-            or unicodedata.east_asian_width(right[0]) in wide):
-        return left + right
-    return f"{left} {right}"
+class EngineFault(Exception):
+    """Recognition cannot run for a reason the user can fix, shown as this fault."""
+
+    def __init__(self, fault: SessionFault) -> None:
+        super().__init__(fault.value)
+        self.fault = fault
 
 
 class ModelEngine:
@@ -61,7 +57,8 @@ class ModelEngine:
     recognition queued after it never needs a separate readiness check.
     Subclasses load their models and define how a recording is previewed and
     finished; those run on the engine thread with the recording's progress,
-    which nothing else touches.
+    which nothing else touches, and raise EngineFault for problems the user
+    can fix.
     """
 
     PREVIEW_INTERVAL_MS = 250  # from one preview finishing to the next starting
@@ -165,9 +162,8 @@ class LocalRecognitionSession:
             return  # The final text replaces any preview.
         try:
             text = preview.result()
-        except Exception:
-            logger.exception("Local ASR preview failed")
-            self._callbacks.failed(SessionFault.RECOGNITION)
+        except Exception as error:
+            self._fail("Local ASR preview failed", error)
             return
         if text is not None:
             self._callbacks.result(text)
@@ -197,12 +193,19 @@ class LocalRecognitionSession:
     def _on_recognized(self, recognition: Future) -> None:
         try:
             text = recognition.result()
-        except Exception:
-            logger.exception("Local ASR failed")
-            self._callbacks.failed(SessionFault.RECOGNITION)
+        except Exception as error:
+            self._fail("Local ASR failed", error)
             return
         self._callbacks.result(text)
         self._callbacks.completed()
+
+    def _fail(self, message: str, error: BaseException) -> None:
+        if isinstance(error, EngineFault):
+            logger.error("%s: %s (%r)", message, error.fault.value, error.__cause__)
+            self._callbacks.failed(error.fault)
+        else:
+            logger.error(message, exc_info=error)
+            self._callbacks.failed(SessionFault.RECOGNITION)
 
     def close(self) -> None:
         self._closed = True
