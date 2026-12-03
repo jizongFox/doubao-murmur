@@ -9,12 +9,11 @@ import pytest
 
 pytest.importorskip("gi")
 
-from doubao_murmur import app as app_module, local_recognition as local, transcription
+from doubao_murmur import app as app_module, local_recognition as local, qwen_recognition as qwen, transcription
 from doubao_murmur.app_state import AppState, LoginStatus, RecordingState
 from doubao_murmur.config import (
     AUDIO_SAMPLE_RATE,
     RECOGNITION_BACKEND_DOUBAO,
-    RECOGNITION_BACKEND_LOCAL,
     RECORDING_MODE_HOLD,
     SESSION_NOTICE_DURATION,
     Settings,
@@ -38,12 +37,32 @@ class FakeStream:
         self.rate, self.samples = rate, samples
 
 
+class LockedGLib(FakeGLib):
+    """FakeGLib that the engine thread can post callbacks to."""
+
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.RLock()
+
+    def timeout_add(self, *args):
+        with self.lock:
+            return super().timeout_add(*args)
+
+    def source_remove(self, source_id):
+        with self.lock:
+            return super().source_remove(source_id)
+
+    def advance(self, milliseconds):
+        with self.lock:
+            return super().advance(milliseconds)
+
+
 class FakeRecognizer:
-    """Return scripted text per segment; optionally hold each decode at a gate."""
+    """Return scripted text per chunk; optionally hold each decode at a gate."""
 
     def __init__(self):
         self.texts = []
-        self.decoded = []  # (seconds, first sample) per segment
+        self.decoded = []  # (seconds, first sample) per chunk
         self.error = None
         self.gate = None
         self.decoding = threading.Event()
@@ -72,7 +91,7 @@ class FakeVad:
         self.heard = False
 
     def accept_waveform(self, samples):
-        assert len(samples) == local._VAD_WINDOW
+        assert len(samples) == qwen._VAD_WINDOW
         self.heard = self.heard or max(abs(s) for s in samples) > 0.1
 
     def is_speech_detected(self):
@@ -87,7 +106,7 @@ class FakeVad:
 
 @pytest.fixture
 def recorder(monkeypatch):
-    glib = FakeGLib()
+    glib = LockedGLib()
     monkeypatch.setattr(transcription, "GLib", glib)
     monkeypatch.setattr(local, "GLib", glib)
     monkeypatch.setattr(transcription.time, "monotonic", lambda: glib.now / 1000)
@@ -102,8 +121,8 @@ def recorder(monkeypatch):
             raise load_failures.pop(0)
         return recognizer, FakeVad()
 
-    monkeypatch.setattr(local, "_create_models", create_models)
-    engine = local.LocalEngine()
+    monkeypatch.setattr(qwen, "_create_models", create_models)
+    engine = qwen.QwenEngine()
     state = AppState()
     state.login_status = LoginStatus.NOT_LOGGED_IN
     manager = transcription.TranscriptionManager(
@@ -121,9 +140,16 @@ def recorder(monkeypatch):
         engine._executor.submit(lambda: None).result(5)
         glib.advance(0)
 
+    def preview():
+        glib.advance(qwen.QwenEngine.PREVIEW_INTERVAL_MS)
+        settle()
+
+    shown = []
+    state.connect("transcription-text-changed", lambda _state, text: shown.append(text))
     yield SimpleNamespace(
         manager=manager, state=state, glib=glib, audio=audio, recognizer=recognizer,
         loads=loads, load_failures=load_failures, speak=speak, settle=settle,
+        preview=preview, shown=shown,
     )
     engine.close()
 
@@ -152,6 +178,15 @@ def test_recording_is_recognized_after_input_ends_without_login(recorder):
     assert recorder.recognizer.decoded == [(1.5, 0.5)]
     assert recorder.state.recording_state == RecordingState.IDLE
     assert recorder.state.login_status == LoginStatus.NOT_LOGGED_IN
+
+
+def test_text_invented_after_the_end_of_text_token_is_dropped(recorder):
+    recorder.recognizer.texts = [
+        "这。<|endoftext|>Human Rights Watch（人权观察）是美国一家独立的国际人权组织。"
+    ]
+    record(recorder, tone(1))
+
+    recorder.manager.on_paste.assert_called_once_with("这。")
 
 
 def test_model_loads_once_for_later_recordings(recorder):
@@ -200,11 +235,11 @@ def test_empty_or_failed_recognition_shows_notice_without_pasting(recorder, text
     recorder.manager.on_overlay_hide.assert_called_once()
 
 
-def test_cancel_skips_remaining_segments_and_frees_engine_for_next_recording(recorder):
+def test_cancel_skips_remaining_chunks_and_frees_engine_for_next_recording(recorder):
     recorder.recognizer.texts = ["被取消的第一段", "下一次录音"]
     recorder.recognizer.gate = threading.Event()
     recorder.manager.handle_start()
-    recorder.speak(tone(45))  # three segments
+    recorder.speak(tone(4 * qwen.CHUNK_SECONDS))  # several chunks
     recorder.manager.handle_stop()
     assert recorder.recognizer.decoding.wait(5)
 
@@ -228,12 +263,13 @@ def test_recording_without_speech_is_not_recognized(recorder):
     recorder.manager.on_paste.assert_not_called()
 
 
-def test_long_recording_skips_segments_without_speech(recorder):
-    recorder.recognizer.texts = ["只有前半段在说话"]
-    record(recorder, tone(15) + tone(15, amplitude=1000))
+def test_long_recording_skips_chunks_without_speech(recorder):
+    recorder.recognizer.texts = ["只有开头在说话"]
+    speech = qwen.CHUNK_SECONDS - qwen.SPLIT_SEARCH_SECONDS + 1  # the first cut follows it
+    record(recorder, tone(speech) + tone(2 * qwen.CHUNK_SECONDS, amplitude=1000))
 
     assert len(recorder.recognizer.decoded) == 1
-    recorder.manager.on_paste.assert_called_once_with("只有前半段在说话")
+    recorder.manager.on_paste.assert_called_once_with("只有开头在说话")
 
 
 @pytest.mark.parametrize("texts, expected", [
@@ -241,29 +277,127 @@ def test_long_recording_skips_segments_without_speech(recorder):
     (["First part.", "second part"], "First part. second part"),
     (["English ends", "中文开头"], "English ends中文开头"),
 ])
-def test_long_recording_joins_segment_transcripts(recorder, texts, expected):
+def test_long_recording_joins_chunk_transcripts(recorder, texts, expected):
     recorder.recognizer.texts = list(texts)
-    record(recorder, tone(30))
+    record(recorder, tone(qwen.CHUNK_SECONDS + 2))
 
     recorder.manager.on_paste.assert_called_once_with(expected)
 
 
-def test_app_records_locally_without_login_and_releases_model_on_switch(monkeypatch, tmp_path):
+def test_previews_show_text_while_recording_and_final_text_replaces_them(recorder):
+    recorder.recognizer.texts = ["预览一", "预览二", "最终全文"]
+    recorder.manager.handle_start()
+    recorder.speak(tone(2))
+    recorder.preview()
+    assert recorder.state.transcription_text == "预览一"
+    assert recorder.state.recording_state == RecordingState.RECORDING
+    recorder.speak(tone(1))
+    recorder.preview()
+    assert recorder.state.transcription_text == "预览二"
+
+    recorder.manager.handle_stop()
+    recorder.settle()
+    recorder.manager.on_paste.assert_called_once_with("最终全文")
+    assert [seconds for seconds, _ in recorder.recognizer.decoded] == [2.0, 3.0, 3.0]
+
+
+def test_previews_wait_while_no_speech_is_heard(recorder):
+    recorder.recognizer.texts = ["开始说话了"]
+    recorder.manager.handle_start()
+    recorder.speak(tone(2, amplitude=1000))
+    recorder.preview()
+    recorder.preview()
+    assert recorder.recognizer.decoded == []
+
+    recorder.speak(tone(1))
+    recorder.preview()
+    assert recorder.state.transcription_text == "开始说话了"
+
+
+def test_long_recording_finalizes_chunks_while_recording(recorder):
+    recorder.recognizer.texts = ["第一段", "预览", "结尾"]
+    recorder.manager.handle_start()
+    recorder.speak(tone(qwen.CHUNK_SECONDS + 2))
+    recorder.preview()
+    assert recorder.state.transcription_text == "第一段预览"
+
+    recorder.manager.handle_stop()
+    recorder.settle()
+    recorder.manager.on_paste.assert_called_once_with("第一段结尾")
+    first = qwen.CHUNK_SECONDS - qwen.SPLIT_SEARCH_SECONDS + 0.05  # where a steady tone is cut
+    rest = qwen.CHUNK_SECONDS + 2 - first
+    assert [round(seconds, 2) for seconds, _ in recorder.recognizer.decoded] == [
+        round(first, 2), round(rest, 2), round(rest, 2),
+    ]
+
+
+def test_preview_running_at_stop_is_never_shown(recorder):
+    recorder.recognizer.texts = ["过时的预览", "最终全文"]
+    recorder.recognizer.gate = threading.Event()
+    recorder.manager.handle_start()
+    recorder.speak(tone(2))
+    recorder.glib.advance(qwen.QwenEngine.PREVIEW_INTERVAL_MS)
+    assert recorder.recognizer.decoding.wait(5)
+
+    recorder.manager.handle_stop()
+    recorder.recognizer.gate.set()
+    recorder.settle()
+    recorder.manager.on_paste.assert_called_once_with("最终全文")
+    assert "过时的预览" not in recorder.shown
+
+
+def test_failed_preview_ends_recording(recorder):
+    recorder.recognizer.error = RuntimeError("decoder failed")
+    recorder.manager.handle_start()
+    recorder.speak(tone(2))
+    recorder.preview()
+
+    assert recorder.state.session_status.fault == SessionFault.RECOGNITION
+    assert recorder.state.recording_state == RecordingState.IDLE
+
+
+def test_cancel_stops_previews(recorder):
+    recorder.manager.handle_start()
+    recorder.speak(tone(2))
+    recorder.manager.handle_cancel()
+    for _ in range(4):
+        recorder.preview()
+
+    assert recorder.recognizer.decoded == []
+
+
+@pytest.fixture
+def app_with(monkeypatch, tmp_path):
+    """Build the app's components around a saved backend choice."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    save_settings(Settings(RECORDING_MODE_HOLD, RECOGNITION_BACKEND_LOCAL))
     for name in ("Overlay", "KeyboardWindow", "TrayIcon", "HotkeyManager", "TextDelivery"):
         monkeypatch.setattr(app_module, name, Mock())
     monkeypatch.setattr(app_module.X11KeyListener, "is_available", lambda: False)
     monkeypatch.setattr(app_module.EvdevListener, "is_available", lambda: False)
     monkeypatch.setattr(transcription, "AudioCapture", Mock())
-    engine = Mock()
-    monkeypatch.setattr(app_module, "LocalEngine", Mock(return_value=engine))
-    app = app_module.DoubaoMurmurApp()
-    app._show_login = Mock()
-    app._setup_components()
+    engine_type = Mock()
+    engine_type.return_value.PREVIEW_INTERVAL_MS = 250
+    monkeypatch.setattr(app_module, "QwenEngine", engine_type)
+
+    def build(settings):
+        save_settings(settings)
+        app = app_module.DoubaoMurmurApp()
+        app._show_login = Mock()
+        app._setup_components()
+        return app
+
+    return build
+
+
+def test_app_records_locally_without_login_and_releases_model_on_switch(app_with):
+    app = app_with(Settings(RECORDING_MODE_HOLD, "local"))
+    engine = app_module.QwenEngine.return_value
     manager = app.transcription_manager
     tray = app_module.TrayIcon.call_args.kwargs
-    assert tray["recognition_backend"] == RECOGNITION_BACKEND_LOCAL
+    assert ("local", "本地识别：千问 Qwen3-ASR（更准，离线）") in tray["recognition_backends"]
+    assert ("streaming", "本地流式识别：Zipformer（更快，离线）") in tray["recognition_backends"]
+    assert tray["recognition_backend"] == "local"
+    app_module.TrayIcon.return_value.start.assert_called_once_with(show_window=False)
 
     manager.handle_start()
     assert app.app_state.login_status == LoginStatus.NOT_LOGGED_IN
@@ -278,29 +412,31 @@ def test_app_records_locally_without_login_and_releases_model_on_switch(monkeypa
     manager.handle_start()
     app._show_login.assert_called_once_with()
     assert app.app_state.recording_state == RecordingState.IDLE
-    assert app_module.LocalEngine.call_count == 1
+    assert app_module.QwenEngine.call_count == 1
 
 
-def test_short_audio_is_one_segment():
-    pcm = tone(local.MAX_SEGMENT_SECONDS)
-    assert local.split_segments(pcm) == [pcm]
+def test_unknown_saved_backend_falls_back_to_doubao_login(app_with):
+    app = app_with(Settings(recognition_backend="removed-backend"))
+
+    assert app_module.TrayIcon.call_args.kwargs["recognition_backend"] == RECOGNITION_BACKEND_DOUBAO
+    app_module.TrayIcon.return_value.start.assert_called_once_with(show_window=True)
+    app.transcription_manager.handle_start()
+    app._show_login.assert_called_once_with()
 
 
-def test_long_audio_is_cut_inside_pauses_not_between_words():
-    # Quiet pauses at 16.0-16.7 s and 35.4-36.1 s. The digital silence at
-    # 19.0 s is quieter than either, but it is one frame between two words.
-    pause = tone(0.7, amplitude=100)
-    pcm = bytearray(tone(16) + pause + tone(18.7) + pause + tone(10))
-    between_words = round(19.0 * AUDIO_SAMPLE_RATE) * 2
-    pcm[between_words:between_words + local._FRAME_BYTES] = tone(0.1, amplitude=0)
+def test_chunks_are_cut_inside_pauses_not_between_words():
+    # A quiet 700 ms pause, and later one frame of digital silence that is
+    # quieter but lies between two words; both inside the search window.
+    pause_at = qwen.CHUNK_SECONDS - qwen.SPLIT_SEARCH_SECONDS + 0.5
+    between_words = qwen.CHUNK_SECONDS - 1.0
+    pcm = bytearray(
+        tone(pause_at) + tone(0.7, amplitude=100)
+        + tone(qwen.CHUNK_SECONDS + 2 - pause_at - 0.7)
+    )
+    start = round(between_words * AUDIO_SAMPLE_RATE) * 2
+    pcm[start:start + qwen._FRAME_BYTES] = tone(0.1, amplitude=0)
     pcm = bytes(pcm)
 
-    segments = local.split_segments(pcm)
+    cut = duration(pcm[:qwen._find_cut(pcm)])
 
-    assert b"".join(segments) == pcm
-    assert all(duration(s) <= local.MAX_SEGMENT_SECONDS for s in segments)
-    first_cut = duration(segments[0])
-    second_cut = first_cut + duration(segments[1])
-    assert 16.0 < first_cut < 16.7
-    assert 35.4 < second_cut < 36.1
-    assert len(segments) == 3
+    assert pause_at < cut < pause_at + 0.7

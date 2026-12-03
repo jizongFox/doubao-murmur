@@ -15,7 +15,7 @@ from gi.repository import Gio, Gtk
 
 from doubao_murmur.app_state import AppState, LoginStatus
 from doubao_murmur.config import (
-    RECOGNITION_BACKEND_LOCAL,
+    RECOGNITION_BACKEND_DOUBAO,
     RECORDING_MODE_HOLD,
     load_settings,
     save_settings,
@@ -25,10 +25,16 @@ from doubao_murmur.hotkey.evdev_listener import EvdevListener
 from doubao_murmur.hotkey.manager import HotkeyManager
 from doubao_murmur.hotkey.x11_listener import X11KeyListener
 from doubao_murmur.keyboard.keyboard_window import KeyboardWindow
-from doubao_murmur.local_recognition import LocalEngine, LocalRecognitionSession
+from doubao_murmur.local_recognition import LocalModel
 from doubao_murmur.params_store import ParamsStore
 from doubao_murmur.paste.delivery import DeliveryOutcome, TextDelivery
-from doubao_murmur.recognition import RecognitionCallbacks, RecognitionSession
+from doubao_murmur.qwen_recognition import QwenEngine
+from doubao_murmur.recognition import (
+    RecognitionBackend,
+    RecognitionCallbacks,
+    RecognitionSession,
+)
+from doubao_murmur.streaming_recognition import StreamingEngine
 from doubao_murmur.transcription import TranscriptionManager
 from doubao_murmur.ui.login_window import LoginWindow
 from doubao_murmur.ui.overlay import Overlay
@@ -54,7 +60,22 @@ class DoubaoMurmurApp(Gtk.Application):
         self.transcription_manager: TranscriptionManager | None = None
         self.keyboard: KeyboardWindow | None = None
         self.text_delivery: TextDelivery | None = None
-        self._local_engine: LocalEngine | None = None
+        qwen, streaming = LocalModel(QwenEngine), LocalModel(StreamingEngine)
+        # The only list of recognition backends; the first is the fallback.
+        self.backends = (
+            RecognitionBackend(
+                RECOGNITION_BACKEND_DOUBAO, "豆包在线识别（需要登录）",
+                self._create_doubao_session, lambda: None,
+            ),
+            RecognitionBackend(
+                "local", "本地识别：千问 Qwen3-ASR（更准，离线）",
+                qwen.create_session, qwen.release,
+            ),
+            RecognitionBackend(
+                "streaming", "本地流式识别：Zipformer（更快，离线）",
+                streaming.create_session, streaming.release,
+            ),
+        )
         self._setup_done = False
 
     def do_activate(self):
@@ -140,24 +161,37 @@ class DoubaoMurmurApp(Gtk.Application):
             on_overlay_reset_clicked=self._reset_overlay_position,
             recording_mode=self.settings.recording_mode,
             on_recording_mode_changed=self._set_recording_mode,
-            recognition_backend=self.settings.recognition_backend,
+            recognition_backends=[(b.id, b.label) for b in self.backends],
+            recognition_backend=self._selected_backend().id,
             on_recognition_backend_changed=self._set_recognition_backend,
         )
-        self.tray_icon.start()
+        # Pop up only when user action is required: Doubao selected, not logged in.
+        self.tray_icon.start(show_window=(
+            self._selected_backend().id == RECOGNITION_BACKEND_DOUBAO
+            and self.app_state.login_status != LoginStatus.LOGGED_IN
+        ))
 
         logger.info(
             "All components initialized (recording mode=%s, backend=%s)",
-            self.settings.recording_mode, self.settings.recognition_backend,
+            self.settings.recording_mode, self._selected_backend().id,
+        )
+
+    def _selected_backend(self) -> RecognitionBackend:
+        """The saved choice, or the first backend when it names none of them."""
+        return next(
+            (b for b in self.backends if b.id == self.settings.recognition_backend),
+            self.backends[0],
         )
 
     def _create_recognition_session(
         self, callbacks: RecognitionCallbacks
     ) -> RecognitionSession | None:
-        """Compose the selected backend and its prerequisites in one place."""
-        if self.settings.recognition_backend == RECOGNITION_BACKEND_LOCAL:
-            if self._local_engine is None:
-                self._local_engine = LocalEngine()
-            return LocalRecognitionSession(callbacks, self._local_engine)
+        return self._selected_backend().create_session(callbacks)
+
+    def _create_doubao_session(
+        self, callbacks: RecognitionCallbacks
+    ) -> RecognitionSession | None:
+        """Check the Doubao login before connecting; prompt for it when missing."""
         if self.app_state.login_status != LoginStatus.LOGGED_IN:
             self._show_login()
             return None
@@ -183,16 +217,11 @@ class DoubaoMurmurApp(Gtk.Application):
             self.hotkey_manager.set_recording_mode(mode)
         self._update_settings(recording_mode=mode)
 
-    def _set_recognition_backend(self, backend: str) -> None:
-        self._update_settings(recognition_backend=backend)
-        if backend != RECOGNITION_BACKEND_LOCAL:
-            self._close_local_engine()
-
-    def _close_local_engine(self) -> None:
-        """Release the loaded model (over 1 GB); a recording still using it may fail."""
-        if self._local_engine:
-            self._local_engine.close()
-            self._local_engine = None
+    def _set_recognition_backend(self, backend_id: str) -> None:
+        previous = self._selected_backend()
+        self._update_settings(recognition_backend=backend_id)
+        if self._selected_backend() is not previous:
+            previous.release()
 
     def _update_settings(self, **changes) -> None:
         self.settings = replace(self.settings, **changes)
@@ -400,7 +429,8 @@ class DoubaoMurmurApp(Gtk.Application):
             self.login_window.destroy()
         if self.transcription_manager:
             self.transcription_manager.handle_cancel()
-        self._close_local_engine()
+        for backend in self.backends:
+            backend.release()
         if self.hotkey_manager:
             self.hotkey_manager.stop()
         self.release()

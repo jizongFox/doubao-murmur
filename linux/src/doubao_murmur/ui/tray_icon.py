@@ -19,12 +19,7 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, Gtk
 
 from doubao_murmur.app_state import AppState, LoginStatus
-from doubao_murmur.config import (
-    RECOGNITION_BACKEND_DOUBAO,
-    RECOGNITION_BACKEND_LOCAL,
-    RECORDING_MODE_HOLD,
-    RECORDING_MODE_TOGGLE,
-)
+from doubao_murmur.config import RECORDING_MODE_HOLD, RECORDING_MODE_TOGGLE
 from doubao_murmur.ui.sni_tray import SniTray
 
 logger = logging.getLogger(__name__)
@@ -47,7 +42,8 @@ class TrayIcon:
         on_overlay_reset_clicked=None,
         recording_mode=RECORDING_MODE_TOGGLE,
         on_recording_mode_changed=None,
-        recognition_backend=RECOGNITION_BACKEND_DOUBAO,
+        recognition_backends=(),  # (id, label) pairs
+        recognition_backend=None,
         on_recognition_backend_changed=None,
     ) -> None:
         self.app_state = app_state
@@ -59,6 +55,7 @@ class TrayIcon:
         self._on_overlay_reset_clicked = on_overlay_reset_clicked
         self._recording_mode = recording_mode
         self._on_recording_mode_changed = on_recording_mode_changed
+        self._recognition_backends = recognition_backends
         self._recognition_backend = recognition_backend
         self._on_recognition_backend_changed = on_recognition_backend_changed
         self._sni: SniTray | None = None
@@ -66,19 +63,19 @@ class TrayIcon:
         self._status_label: Gtk.Label | None = None
         self._primary_button: Gtk.Button | None = None
 
-    def start(self) -> None:
-        """Create the control window and (if possible) the tray icon."""
+    def start(self, show_window: bool) -> None:
+        """Create the control window and (if possible) the tray icon.
+
+        The window starts hidden unless show_window; launching the app again
+        or clicking the tray icon presents it.
+        """
         self._build_control_window()
         self._start_sni()
         self.app_state.connect(
             "login-status-changed", lambda *_: self._refresh()
         )
         self._refresh()
-        # Start minimized: only pop up when user action is required
-        # (Doubao selected but not logged in). Re-activating the app
-        # (launching it again) or clicking the tray icon presents the window.
-        if (self._recognition_backend == RECOGNITION_BACKEND_DOUBAO
-                and self.app_state.login_status != LoginStatus.LOGGED_IN):
+        if show_window:
             self._window.present()
 
     # -- tray icon -----------------------------------------------------------
@@ -203,23 +200,16 @@ class TrayIcon:
         backend_label.set_margin_top(4)
         box.append(backend_label)
 
-        doubao_backend = Gtk.CheckButton(label="豆包在线识别（需要登录）")
-        local_backend = Gtk.CheckButton(
-            label="本地识别（Qwen3-ASR，离线，无需登录）"
-        )
-        local_backend.set_group(doubao_backend)
-        if self._recognition_backend == RECOGNITION_BACKEND_LOCAL:
-            local_backend.set_active(True)
-        else:
-            doubao_backend.set_active(True)
-        doubao_backend.connect(
-            "toggled", self._on_recognition_backend_toggled, RECOGNITION_BACKEND_DOUBAO
-        )
-        local_backend.connect(
-            "toggled", self._on_recognition_backend_toggled, RECOGNITION_BACKEND_LOCAL
-        )
-        box.append(doubao_backend)
-        box.append(local_backend)
+        group = None
+        for backend_id, label in self._recognition_backends:
+            button = Gtk.CheckButton(label=label)
+            if group is None:
+                group = button
+            else:
+                button.set_group(group)
+            button.set_active(backend_id == self._recognition_backend)
+            button.connect("toggled", self._on_recognition_backend_toggled, backend_id)
+            box.append(button)
 
         if self._on_keyboard_clicked:
             keyboard_button = Gtk.Button(label="⌨ 软键盘")

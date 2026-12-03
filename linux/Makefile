@@ -1,4 +1,4 @@
-.PHONY: install run test clean deb flatpak-build flatpak-install local-model
+.PHONY: install run test clean deb flatpak-build flatpak-install local-model streaming-model
 
 # Install Python dependencies
 install:
@@ -37,6 +37,19 @@ local-model:
 	mkdir -p "$(MODELS_DIR)"
 	curl -fL -o "$(MODELS_DIR)/silero_vad.onnx" $(MODELS_URL)/silero_vad.onnx
 	curl -fL $(MODELS_URL)/$(LOCAL_MODEL).tar.bz2 | tar xj -C "$(MODELS_DIR)"
+
+# Download the streaming recognition and punctuation models (~550 MB); the
+# unused fp32 copies are removed afterwards, leaving ~270 MB.
+STREAMING_MODEL = sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20
+PUNCTUATION_MODEL = sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8
+PUNCTUATION_URL = https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models
+
+streaming-model:
+	mkdir -p "$(MODELS_DIR)"
+	curl -fL $(MODELS_URL)/$(STREAMING_MODEL).tar.bz2 | tar xj -C "$(MODELS_DIR)"
+	cd "$(MODELS_DIR)/$(STREAMING_MODEL)" && rm -rf test_wavs \
+		encoder-epoch-99-avg-1.onnx joiner-epoch-99-avg-1.onnx decoder-epoch-99-avg-1.int8.onnx
+	curl -fL $(PUNCTUATION_URL)/$(PUNCTUATION_MODEL).tar.bz2 | tar xj -C "$(MODELS_DIR)"
 
 # Clean build artifacts
 clean:
