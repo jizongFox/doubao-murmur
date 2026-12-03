@@ -25,6 +25,9 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
 ]
+local = [
+    "sherpa-onnx>=2.0.3",
+]
 
 [project.scripts]
 doubao-murmur = "doubao_murmur.__main__:main"

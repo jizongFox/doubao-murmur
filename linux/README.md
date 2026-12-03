@@ -11,6 +11,7 @@
 - 📝 **实时转写**: 说话时文字实时显示在屏幕顶部悬浮条中（不抢焦点、不挡输入）
 - 📋 **自动粘贴**: 识别结果自动粘贴到当前输入框；终端自动改用 `Ctrl+Shift+V`
 - 🔐 **登录一次**: 通过内置 WebView 登录豆包，凭证持久化存储
+- 🔒 **本地离线识别（可选）**: 改用千问 Qwen3-ASR 在本机识别，无需登录，语音不离开本机（见[下文](#-本地离线识别可选)）
 - 🛎 **系统托盘**: 常驻托盘 🎤 图标，左键打开控制面板，右键菜单登录/退出（KDE 等支持 StatusNotifierItem 的桌面）
 - ⌨️ **屏幕触摸键盘**: SteamOS 桌面模式下的可拖动、可缩放软键盘，专为掌机握持设计的**分体**与**左/右单手**布局（见下文）
 
@@ -221,6 +222,48 @@ PYTHONPATH=src .venv/bin/python -m doubao_murmur
 之后在任何应用里按 R3 即可开始/结束语音输入。应用通过 X11 层（XRecord）监听按键，
 Steam 注入的按键和物理键盘都能识别，无需额外权限。
 
+## 🔒 本地离线识别（可选）
+
+除了豆包在线识别，也可以在本机运行千问 [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR)
+0.6B（int8，由 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 在 CPU 上推理）。
+不需要登录豆包，语音不会离开本机。
+
+1. 安装 sherpa-onnx：
+   - Flatpak：已内置，无需操作
+   - 源码运行：`.venv/bin/python -m pip install -e '.[local]'`
+   - `.deb`：包内不含 sherpa-onnx（apt 中没有），可装到当前用户目录：
+     `python3 -m pip install --user --break-system-packages 'sherpa-onnx>=2.0.3'`
+2. 下载模型（约 900 MB）：
+
+   ```bash
+   cd linux
+   make local-model
+   # Flatpak 的数据目录不同：
+   make local-model MODELS_DIR=$HOME/.var/app/com.doubao.Murmur/data/doubao-murmur/models
+   ```
+
+   不用 make 时，把
+   [识别模型压缩包](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2)
+   解压到 `~/.local/share/doubao-murmur/models/`（设置了 `XDG_DATA_HOME` 时为其下的
+   `doubao-murmur/models/`），并把
+   [语音检测模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx)
+   `silero_vad.onnx` 放到同一目录。
+3. 在控制面板的 **识别方式** 中选择 **本地识别**。
+
+快捷键和粘贴与在线识别相同，区别如下：
+
+- 说话时悬浮条不显示实时文字；停止录音后整段识别，状态栏显示“正在本地识别”。
+- 首次录音时模型在后台加载（约 2 秒），与说话同时进行。
+- 参考耗时（Intel Core Ultra 9 275HX，4 线程）：3 秒语音约 0.4 秒出结果，10 秒约 1.1 秒，
+  30 秒约 4.4 秒，60 秒约 10 秒。超过 20 秒的录音在停顿处切成多段依次识别。
+  Steam Deck 等较慢的 CPU 会明显更慢。
+- 模型加载后约占 1.2 GB 内存，识别后约 2–3 GB 并保持；切回豆包或退出应用时释放。
+- 只有背景声、没有说话的录音不会被识别（模型对纯噪声会编出整句话）：每段识别前先用
+  Silero VAD 检测人声，没听到就跳过，提示“未收到识别文字”。不到 1 秒的极短语音偶尔也会
+  被当成没说话，重说一次即可。
+- 缺少 sherpa-onnx 或模型文件时，录音会立即结束并提示“本地识别不可用”；
+  日志中 `Local ASR unavailable` 一行给出模型路径和原因。
+
 ## ⚠️ Wayland / GNOME 用户须知
 
 本项目最初是为 SteamOS 的 KDE Plasma（X11）写的，**在 Wayland 会话下功能受限**。
@@ -321,10 +364,12 @@ Bluefin 等定制版默认带这个扩展。没有托盘时，再执行一次
   完成后按原规则粘贴；失败时保留已有文字到剪贴板；取消时丢弃旧回调。
 - `doubao_recognition.py` 管理豆包凭证、连接与收尾期限，复用
   `asr_client.py` 的 WebSocket 和音频缓冲。停录前尚未连上时，保留已收音频。
-  本地实现可自行决定模型加载、推理时限和结果何时完成。
-- 后端选择集中在 `DoubaoMurmurApp._create_recognition_session()`。
-  新增本地实现时，在这里返回本地会话，再接入所需的设置入口。
-  默认仍为豆包在线识别；此处的接口不依赖具体本地模型或推理库。
+- `local_recognition.py` 是本地实现：`LocalEngine` 持有模型和唯一的推理线程，
+  加载是该线程上的第一个任务，之后的识别自然排在其后；`LocalRecognitionSession`
+  录音时只缓冲音频，停录后整段识别，超过 20 秒的录音在停顿处切分，VAD 没听到人声的段落跳过。
+- 后端选择集中在 `DoubaoMurmurApp._create_recognition_session()`，依据
+  `settings.json` 中的 `recognition_backend`（控制面板 **识别方式**），默认豆包。
+  新增后端时在这里返回它的会话，并在 `config.RECOGNITION_BACKENDS` 和控制面板中加入选项。
 
 更改会话判定时测试 `test_desktop.py`；更改后端优先级时测试 hotkey / paste
 用例。真实 X11 启动检查单独在 Xvfb 中运行，避免单元测试读取键盘或注入按键。
@@ -338,6 +383,7 @@ linux/
 │   ├── config.py            # 配置常量
 │   ├── asr_client.py        # WebSocket ASR 客户端
 │   ├── doubao_recognition.py # 豆包识别会话及策略
+│   ├── local_recognition.py # 本地 Qwen3-ASR 识别（sherpa-onnx）
 │   ├── recognition.py       # 识别会话接口
 │   ├── audio_capture.py     # 麦克风音频采集
 │   ├── transcription.py     # 录音状态机
@@ -362,10 +408,11 @@ linux/
 
 ## 🔧 配置
 
-登录凭证存储在 `~/.config/doubao-murmur/asr_params.json`，录音方式存储在
-`~/.config/doubao-murmur/settings.json`。
+登录凭证存储在 `~/.config/doubao-murmur/asr_params.json`，录音方式和识别方式存储在
+`~/.config/doubao-murmur/settings.json`，本地识别模型位于
+`~/.local/share/doubao-murmur/models/`。
 
-删除此文件可以强制重新登录：
+删除登录凭证可以强制重新登录：
 
 ```bash
 rm ~/.config/doubao-murmur/asr_params.json

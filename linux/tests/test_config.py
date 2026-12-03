@@ -11,14 +11,17 @@ from doubao_murmur.config import (
     AUDIO_SAMPLE_RATE,
     AUTH_ERROR_CODES,
     AUTH_ERROR_KEYWORDS,
+    RECOGNITION_BACKEND_DOUBAO,
+    RECOGNITION_BACKEND_LOCAL,
     RECORDING_MODE_HOLD,
     RECORDING_MODE_TOGGLE,
     WSS_BASE_URL,
+    Settings,
     get_config_dir,
     get_params_path,
     get_settings_path,
-    load_recording_mode,
-    save_recording_mode,
+    load_settings,
+    save_settings,
 )
 
 
@@ -52,17 +55,38 @@ def test_get_params_path(tmp_path, monkeypatch):
     assert path == tmp_path / "doubao-murmur" / "asr_params.json"
 
 
-def test_recording_mode_defaults_and_persists(tmp_path, monkeypatch):
+def test_settings_default_and_persist_together(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
 
-    assert load_recording_mode() == RECORDING_MODE_TOGGLE
+    assert load_settings() == Settings(RECORDING_MODE_TOGGLE, RECOGNITION_BACKEND_DOUBAO)
 
-    save_recording_mode(RECORDING_MODE_HOLD)
-    assert load_recording_mode() == RECORDING_MODE_HOLD
+    save_settings(Settings(RECORDING_MODE_HOLD, RECOGNITION_BACKEND_LOCAL))
+    assert load_settings() == Settings(RECORDING_MODE_HOLD, RECOGNITION_BACKEND_LOCAL)
 
 
-def test_invalid_recording_mode_falls_back_to_toggle(tmp_path, monkeypatch):
+@pytest.mark.parametrize("content", [
+    '{"recording_mode": "unknown", "recognition_backend": "cloud"}', "[]", "{",
+])
+def test_invalid_settings_fall_back_to_defaults(tmp_path, monkeypatch, content):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    get_settings_path().write_text('{"recording_mode": "unknown"}')
+    get_settings_path().write_text(content)
 
-    assert load_recording_mode() == RECORDING_MODE_TOGGLE
+    assert load_settings() == Settings()
+
+
+def test_invalid_value_keeps_other_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    get_settings_path().write_text('{"recording_mode": "hold", "recognition_backend": "cloud"}')
+
+    assert load_settings() == Settings(RECORDING_MODE_HOLD, RECOGNITION_BACKEND_DOUBAO)
+
+
+@pytest.mark.parametrize("settings", [
+    Settings(recording_mode="unknown"), Settings(recognition_backend="cloud"),
+])
+def test_unknown_setting_is_not_saved(tmp_path, monkeypatch, settings):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+
+    with pytest.raises(ValueError):
+        save_settings(settings)
+    assert not get_settings_path().exists()

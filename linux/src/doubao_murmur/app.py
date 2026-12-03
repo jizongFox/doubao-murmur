@@ -6,6 +6,7 @@ Orchestrates all components and manages the application lifecycle.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 
 import gi
 
@@ -14,15 +15,17 @@ from gi.repository import Gio, Gtk
 
 from doubao_murmur.app_state import AppState, LoginStatus
 from doubao_murmur.config import (
+    RECOGNITION_BACKEND_LOCAL,
     RECORDING_MODE_HOLD,
-    load_recording_mode,
-    save_recording_mode,
+    load_settings,
+    save_settings,
 )
 from doubao_murmur.doubao_recognition import DoubaoRecognitionSession
 from doubao_murmur.hotkey.evdev_listener import EvdevListener
 from doubao_murmur.hotkey.manager import HotkeyManager
 from doubao_murmur.hotkey.x11_listener import X11KeyListener
 from doubao_murmur.keyboard.keyboard_window import KeyboardWindow
+from doubao_murmur.local_recognition import LocalEngine, LocalRecognitionSession
 from doubao_murmur.params_store import ParamsStore
 from doubao_murmur.paste.delivery import DeliveryOutcome, TextDelivery
 from doubao_murmur.recognition import RecognitionCallbacks, RecognitionSession
@@ -43,7 +46,7 @@ class DoubaoMurmurApp(Gtk.Application):
             flags=Gio.ApplicationFlags.FLAGS_NONE,
         )
         self.app_state = AppState()
-        self.recording_mode = load_recording_mode()
+        self.settings = load_settings()
         self.login_window: LoginWindow | None = None
         self.overlay: Overlay | None = None
         self.tray_icon: TrayIcon | None = None
@@ -51,6 +54,7 @@ class DoubaoMurmurApp(Gtk.Application):
         self.transcription_manager: TranscriptionManager | None = None
         self.keyboard: KeyboardWindow | None = None
         self.text_delivery: TextDelivery | None = None
+        self._local_engine: LocalEngine | None = None
         self._setup_done = False
 
     def do_activate(self):
@@ -92,7 +96,7 @@ class DoubaoMurmurApp(Gtk.Application):
         self.overlay.on_cancel = self.transcription_manager.handle_cancel
 
         # 4. Create hotkey manager
-        self.hotkey_manager = HotkeyManager(self.recording_mode)
+        self.hotkey_manager = HotkeyManager(self.settings.recording_mode)
         self.hotkey_manager.on_toggle = self.transcription_manager.handle_toggle
         self.hotkey_manager.on_start = self.transcription_manager.handle_start
         self.hotkey_manager.on_stop = self.transcription_manager.handle_stop
@@ -134,17 +138,26 @@ class DoubaoMurmurApp(Gtk.Application):
             on_help_clicked=self._show_help,
             on_keyboard_clicked=self._toggle_keyboard,
             on_overlay_reset_clicked=self._reset_overlay_position,
-            recording_mode=self.recording_mode,
+            recording_mode=self.settings.recording_mode,
             on_recording_mode_changed=self._set_recording_mode,
+            recognition_backend=self.settings.recognition_backend,
+            on_recognition_backend_changed=self._set_recognition_backend,
         )
         self.tray_icon.start()
 
-        logger.info("All components initialized (recording mode=%s)", self.recording_mode)
+        logger.info(
+            "All components initialized (recording mode=%s, backend=%s)",
+            self.settings.recording_mode, self.settings.recognition_backend,
+        )
 
     def _create_recognition_session(
         self, callbacks: RecognitionCallbacks
     ) -> RecognitionSession | None:
         """Compose the selected backend and its prerequisites in one place."""
+        if self.settings.recognition_backend == RECOGNITION_BACKEND_LOCAL:
+            if self._local_engine is None:
+                self._local_engine = LocalEngine()
+            return LocalRecognitionSession(callbacks, self._local_engine)
         if self.app_state.login_status != LoginStatus.LOGGED_IN:
             self._show_login()
             return None
@@ -166,13 +179,27 @@ class DoubaoMurmurApp(Gtk.Application):
             self.overlay.reset_position()
 
     def _set_recording_mode(self, mode: str) -> None:
-        self.recording_mode = mode
         if self.hotkey_manager:
             self.hotkey_manager.set_recording_mode(mode)
+        self._update_settings(recording_mode=mode)
+
+    def _set_recognition_backend(self, backend: str) -> None:
+        self._update_settings(recognition_backend=backend)
+        if backend != RECOGNITION_BACKEND_LOCAL:
+            self._close_local_engine()
+
+    def _close_local_engine(self) -> None:
+        """Release the loaded model (over 1 GB); a recording still using it may fail."""
+        if self._local_engine:
+            self._local_engine.close()
+            self._local_engine = None
+
+    def _update_settings(self, **changes) -> None:
+        self.settings = replace(self.settings, **changes)
         try:
-            save_recording_mode(mode)
+            save_settings(self.settings)
         except OSError as e:
-            logger.error("Could not save recording mode: %s", e)
+            logger.error("Could not save settings: %s", e)
 
     def _toggle_keyboard(self) -> None:
         if not self.keyboard:
@@ -338,7 +365,7 @@ class DoubaoMurmurApp(Gtk.Application):
             self.login_window.logout()
 
     def _show_help(self) -> None:
-        if self.recording_mode == RECORDING_MODE_HOLD:
+        if self.settings.recording_mode == RECORDING_MODE_HOLD:
             recording_help = "按住右 Alt 开始录音，松开后结束"
             hotkey_help = "  右 Alt 键：按住说话，松开结束"
         else:
@@ -373,6 +400,7 @@ class DoubaoMurmurApp(Gtk.Application):
             self.login_window.destroy()
         if self.transcription_manager:
             self.transcription_manager.handle_cancel()
+        self._close_local_engine()
         if self.hotkey_manager:
             self.hotkey_manager.stop()
         self.release()
