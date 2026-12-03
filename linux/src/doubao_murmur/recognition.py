@@ -62,3 +62,14 @@ class RecognitionSession(Protocol):
 # Construct a fresh session without starting work or emitting callbacks.
 # Return None when recording cannot start yet (e.g. login is required).
 SessionFactory = Callable[[RecognitionCallbacks], RecognitionSession | None]
+
+
+@dataclass(frozen=True)
+class RecognitionBackend:
+    """One recognition implementation offered in the control panel."""
+
+    id: str  # stored in settings.json
+    label: str
+    create_session: SessionFactory
+    # Free models, threads or connections; called when deselected and on quit.
+    release: Callable[[], None]

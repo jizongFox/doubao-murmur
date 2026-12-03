@@ -370,9 +370,11 @@ Bluefin 等定制版默认带这个扩展。没有托盘时，再执行一次
   加载是该线程上的第一个任务，之后的识别自然排在其后。`LocalRecognitionSession`
   录音时按链式定时器请求预览：未定稿音频超过 6 秒就在停顿处定稿一段，其余部分重新识别后
   通过 `result()` 显示；停录后只识别剩余部分。VAD 没听到人声的段落跳过。
-- 后端选择集中在 `DoubaoMurmurApp._create_recognition_session()`，依据
-  `settings.json` 中的 `recognition_backend`（控制面板 **识别方式**），默认豆包。
-  新增后端时在这里返回它的会话，并在 `config.RECOGNITION_BACKENDS` 和控制面板中加入选项。
+- 所有后端只列在 `DoubaoMurmurApp.backends` 这一个元组里。每项是一个 `RecognitionBackend`：
+  `id`（存进 `settings.json` 的 `recognition_backend`）、控制面板显示的名字、创建会话的函数，
+  以及切换到别的后端或退出时释放模型、线程或连接的 `release`。控制面板的 **识别方式**
+  由这个列表生成；保存的 id 不在列表中时使用第一项（豆包）。新增后端只需写好会话，
+  再在元组里加一项。
 
 更改会话判定时测试 `test_desktop.py`；更改后端优先级时测试 hotkey / paste
 用例。真实 X11 启动检查单独在 Xvfb 中运行，避免单元测试读取键盘或注入按键。

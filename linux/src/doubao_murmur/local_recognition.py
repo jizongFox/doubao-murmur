@@ -334,3 +334,21 @@ class LocalRecognitionSession:
         self._cancel_preview()
         if self._recognition is not None:
             self._recognition.cancel()
+
+
+class QwenModel:
+    """Create the engine on first use; release it to free ~1.9 GB."""
+
+    def __init__(self) -> None:
+        self._engine: LocalEngine | None = None
+
+    def create_session(self, callbacks: RecognitionCallbacks) -> LocalRecognitionSession:
+        if self._engine is None:
+            self._engine = LocalEngine()
+        return LocalRecognitionSession(callbacks, self._engine)
+
+    def release(self) -> None:
+        """Close the engine; a recording still using it may fail."""
+        if self._engine is not None:
+            self._engine.close()
+            self._engine = None

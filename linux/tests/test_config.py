@@ -12,7 +12,6 @@ from doubao_murmur.config import (
     AUTH_ERROR_CODES,
     AUTH_ERROR_KEYWORDS,
     RECOGNITION_BACKEND_DOUBAO,
-    RECOGNITION_BACKEND_LOCAL,
     RECORDING_MODE_HOLD,
     RECORDING_MODE_TOGGLE,
     WSS_BASE_URL,
@@ -60,12 +59,13 @@ def test_settings_default_and_persist_together(tmp_path, monkeypatch):
 
     assert load_settings() == Settings(RECORDING_MODE_TOGGLE, RECOGNITION_BACKEND_DOUBAO)
 
-    save_settings(Settings(RECORDING_MODE_HOLD, RECOGNITION_BACKEND_LOCAL))
-    assert load_settings() == Settings(RECORDING_MODE_HOLD, RECOGNITION_BACKEND_LOCAL)
+    # Backend ids belong to the app; settings keep any name, even an unknown one.
+    save_settings(Settings(RECORDING_MODE_HOLD, "some-backend"))
+    assert load_settings() == Settings(RECORDING_MODE_HOLD, "some-backend")
 
 
 @pytest.mark.parametrize("content", [
-    '{"recording_mode": "unknown", "recognition_backend": "cloud"}', "[]", "{",
+    '{"recording_mode": "unknown", "recognition_backend": 3}', "[]", "{",
 ])
 def test_invalid_settings_fall_back_to_defaults(tmp_path, monkeypatch, content):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
@@ -76,17 +76,14 @@ def test_invalid_settings_fall_back_to_defaults(tmp_path, monkeypatch, content):
 
 def test_invalid_value_keeps_other_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    get_settings_path().write_text('{"recording_mode": "hold", "recognition_backend": "cloud"}')
+    get_settings_path().write_text('{"recording_mode": "hold", "recognition_backend": 3}')
 
     assert load_settings() == Settings(RECORDING_MODE_HOLD, RECOGNITION_BACKEND_DOUBAO)
 
 
-@pytest.mark.parametrize("settings", [
-    Settings(recording_mode="unknown"), Settings(recognition_backend="cloud"),
-])
-def test_unknown_setting_is_not_saved(tmp_path, monkeypatch, settings):
+def test_unknown_recording_mode_is_not_saved(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
 
     with pytest.raises(ValueError):
-        save_settings(settings)
+        save_settings(Settings(recording_mode="unknown"))
     assert not get_settings_path().exists()

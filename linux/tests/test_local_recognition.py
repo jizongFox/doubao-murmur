@@ -14,7 +14,6 @@ from doubao_murmur.app_state import AppState, LoginStatus, RecordingState
 from doubao_murmur.config import (
     AUDIO_SAMPLE_RATE,
     RECOGNITION_BACKEND_DOUBAO,
-    RECOGNITION_BACKEND_LOCAL,
     RECORDING_MODE_HOLD,
     SESSION_NOTICE_DURATION,
     Settings,
@@ -367,22 +366,35 @@ def test_cancel_stops_previews(recorder):
     assert recorder.recognizer.decoded == []
 
 
-def test_app_records_locally_without_login_and_releases_model_on_switch(monkeypatch, tmp_path):
+@pytest.fixture
+def app_with(monkeypatch, tmp_path):
+    """Build the app's components around a saved backend choice."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    save_settings(Settings(RECORDING_MODE_HOLD, RECOGNITION_BACKEND_LOCAL))
     for name in ("Overlay", "KeyboardWindow", "TrayIcon", "HotkeyManager", "TextDelivery"):
         monkeypatch.setattr(app_module, name, Mock())
     monkeypatch.setattr(app_module.X11KeyListener, "is_available", lambda: False)
     monkeypatch.setattr(app_module.EvdevListener, "is_available", lambda: False)
     monkeypatch.setattr(transcription, "AudioCapture", Mock())
-    engine = Mock()
-    monkeypatch.setattr(app_module, "LocalEngine", Mock(return_value=engine))
-    app = app_module.DoubaoMurmurApp()
-    app._show_login = Mock()
-    app._setup_components()
+    monkeypatch.setattr(local, "LocalEngine", Mock())
+
+    def build(settings):
+        save_settings(settings)
+        app = app_module.DoubaoMurmurApp()
+        app._show_login = Mock()
+        app._setup_components()
+        return app
+
+    return build
+
+
+def test_app_records_locally_without_login_and_releases_model_on_switch(app_with):
+    app = app_with(Settings(RECORDING_MODE_HOLD, "local"))
+    engine = local.LocalEngine.return_value
     manager = app.transcription_manager
     tray = app_module.TrayIcon.call_args.kwargs
-    assert tray["recognition_backend"] == RECOGNITION_BACKEND_LOCAL
+    assert ("local", "本地识别（Qwen3-ASR，离线，无需登录）") in tray["recognition_backends"]
+    assert tray["recognition_backend"] == "local"
+    app_module.TrayIcon.return_value.start.assert_called_once_with(show_window=False)
 
     manager.handle_start()
     assert app.app_state.login_status == LoginStatus.NOT_LOGGED_IN
@@ -397,7 +409,16 @@ def test_app_records_locally_without_login_and_releases_model_on_switch(monkeypa
     manager.handle_start()
     app._show_login.assert_called_once_with()
     assert app.app_state.recording_state == RecordingState.IDLE
-    assert app_module.LocalEngine.call_count == 1
+    assert local.LocalEngine.call_count == 1
+
+
+def test_unknown_saved_backend_falls_back_to_doubao_login(app_with):
+    app = app_with(Settings(recognition_backend="removed-backend"))
+
+    assert app_module.TrayIcon.call_args.kwargs["recognition_backend"] == RECOGNITION_BACKEND_DOUBAO
+    app_module.TrayIcon.return_value.start.assert_called_once_with(show_window=True)
+    app.transcription_manager.handle_start()
+    app._show_login.assert_called_once_with()
 
 
 def test_chunks_are_cut_inside_pauses_not_between_words():
