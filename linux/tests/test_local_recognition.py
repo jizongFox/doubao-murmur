@@ -62,6 +62,29 @@ class FakeRecognizer:
         stream.result = SimpleNamespace(text=self.texts.pop(0))
 
 
+class FakeVad:
+    """Hear speech in any window louder than a fixed level."""
+
+    def __init__(self):
+        self.heard = False
+
+    def reset(self):
+        self.heard = False
+
+    def accept_waveform(self, samples):
+        assert len(samples) == local._VAD_WINDOW
+        self.heard = self.heard or max(abs(s) for s in samples) > 0.1
+
+    def is_speech_detected(self):
+        return self.heard
+
+    def flush(self):
+        pass
+
+    def empty(self):
+        return not self.heard
+
+
 @pytest.fixture
 def recorder(monkeypatch):
     glib = FakeGLib()
@@ -73,13 +96,13 @@ def recorder(monkeypatch):
     recognizer = FakeRecognizer()
     loads, load_failures = [], []
 
-    def create_recognizer():
+    def create_models():
         loads.append(recognizer)
         if load_failures:
             raise load_failures.pop(0)
-        return recognizer
+        return recognizer, FakeVad()
 
-    monkeypatch.setattr(local, "_create_recognizer", create_recognizer)
+    monkeypatch.setattr(local, "_create_models", create_models)
     engine = local.LocalEngine()
     state = AppState()
     state.login_status = LoginStatus.NOT_LOGGED_IN
@@ -195,6 +218,22 @@ def test_cancel_skips_remaining_segments_and_frees_engine_for_next_recording(rec
 
     record(recorder, tone(1))
     recorder.manager.on_paste.assert_called_once_with("下一次录音")
+
+
+def test_recording_without_speech_is_not_recognized(recorder):
+    record(recorder, tone(5, amplitude=1000))  # steady noise the VAD rejects
+
+    assert recorder.recognizer.decoded == []
+    assert recorder.state.session_status.fault == SessionFault.NO_TEXT
+    recorder.manager.on_paste.assert_not_called()
+
+
+def test_long_recording_skips_segments_without_speech(recorder):
+    recorder.recognizer.texts = ["只有前半段在说话"]
+    record(recorder, tone(15) + tone(15, amplitude=1000))
+
+    assert len(recorder.recognizer.decoded) == 1
+    recorder.manager.on_paste.assert_called_once_with("只有前半段在说话")
 
 
 @pytest.mark.parametrize("texts, expected", [

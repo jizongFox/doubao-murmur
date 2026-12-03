@@ -1,7 +1,8 @@
 """Offline recognition with Qwen3-ASR through sherpa-onnx.
 
-A recording stays in memory and is recognized after input ends. Nothing is
-sent over the network, and no Doubao login is needed.
+A recording stays in memory and is recognized after input ends; segments in
+which Silero VAD hears no speech are skipped. Nothing is sent over the
+network, and no Doubao login is needed.
 """
 
 from __future__ import annotations
@@ -24,7 +25,17 @@ from doubao_murmur.session_status import ConnectionPhase, SessionFault, SessionS
 logger = logging.getLogger(__name__)
 
 MODEL_NAME = "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
+VAD_MODEL = "silero_vad.onnx"
 NUM_THREADS = 4  # On a 24-thread CPU, 8 threads were barely faster and 12 slower.
+
+# Segments without speech are skipped: from a few seconds of room tone alone
+# the decoder wrote whole sentences (3 of 21 such recordings). Mixed with room
+# tone, Silero at 0.25 passed none of 72 noise-only clips and missed only
+# clipped sub-second fragments; its default 0.5 missed more, 0.2 let room
+# tone through.
+VAD_THRESHOLD = 0.25
+VAD_MIN_SPEECH_SECONDS = 0.1
+_VAD_WINDOW = 512  # samples per Silero window at 16 kHz
 
 # Decoding time and retained memory grow faster than the audio: on a Core
 # Ultra 9 one 60 s pass took 15 s and left ~4.5 GB resident, a 20 s pass 2.5 s
@@ -40,25 +51,33 @@ _FRAME_BYTES = AUDIO_SAMPLE_RATE // 10 * 2  # 100 ms of PCM16
 _PAUSE_FRAMES = 3  # frames on each side of a cut, i.e. a 700 ms window
 
 
-def model_dir() -> Path:
+def models_dir() -> Path:
     data_home = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
-    return Path(data_home) / CONFIG_DIR_NAME / "models" / MODEL_NAME
+    return Path(data_home) / CONFIG_DIR_NAME / "models"
 
 
-def _create_recognizer():
+def _create_models():
+    """Return the recognizer and voice activity detector."""
     # sherpa-onnx raises (rather than exits) for missing or corrupt model files.
     import sherpa_onnx
 
-    directory = model_dir()
-    return sherpa_onnx.OfflineRecognizer.from_qwen3_asr(
-        conv_frontend=str(directory / "conv_frontend.onnx"),
-        encoder=str(directory / "encoder.int8.onnx"),
-        decoder=str(directory / "decoder.int8.onnx"),
-        tokenizer=str(directory / "tokenizer"),
+    asr = models_dir() / MODEL_NAME
+    recognizer = sherpa_onnx.OfflineRecognizer.from_qwen3_asr(
+        conv_frontend=str(asr / "conv_frontend.onnx"),
+        encoder=str(asr / "encoder.int8.onnx"),
+        decoder=str(asr / "decoder.int8.onnx"),
+        tokenizer=str(asr / "tokenizer"),
         num_threads=NUM_THREADS,
         max_total_len=MAX_TOTAL_LEN,
         max_new_tokens=MAX_NEW_TOKENS,
     )
+    config = sherpa_onnx.VadModelConfig()
+    config.silero_vad.model = str(models_dir() / VAD_MODEL)
+    config.silero_vad.threshold = VAD_THRESHOLD
+    config.silero_vad.min_speech_duration = VAD_MIN_SPEECH_SECONDS
+    config.silero_vad.window_size = _VAD_WINDOW
+    config.sample_rate = AUDIO_SAMPLE_RATE
+    return recognizer, sherpa_onnx.VoiceActivityDetector(config)
 
 
 def split_segments(pcm: bytes) -> list[bytes]:
@@ -89,8 +108,24 @@ def _samples(pcm: bytes) -> array.array:
     return samples
 
 
+def _floats(pcm: bytes) -> array.array:
+    return array.array("f", [s / 32768 for s in _samples(pcm)])
+
+
 def _energy(pcm: bytes) -> int:
     return sum(sample * sample for sample in _samples(pcm))
+
+
+def _has_speech(vad, pcm: bytes) -> bool:
+    """Report whether the VAD hears speech, stopping at the first it hears."""
+    # Feed one window per call: sherpa-onnx merges a longer call into one decision.
+    vad.reset()
+    for start in range(0, len(pcm) // 2 - _VAD_WINDOW + 1, _VAD_WINDOW):
+        vad.accept_waveform(_floats(pcm[start * 2:(start + _VAD_WINDOW) * 2]))
+        if vad.is_speech_detected():
+            return True
+    vad.flush()
+    return not vad.empty()
 
 
 def _join(left: str, right: str) -> str:
@@ -115,6 +150,7 @@ class LocalEngine:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="local-asr")
         self._loading: Future | None = None
         self._recognizer = None
+        self._vad = None
 
     def load(self) -> Future:
         """Start loading once; a failed load is retried by the next caller."""
@@ -126,7 +162,7 @@ class LocalEngine:
 
     def _load(self) -> None:
         started = time.monotonic()
-        self._recognizer = _create_recognizer()
+        self._recognizer, self._vad = _create_models()
         logger.info("Local ASR model loaded in %.1f s", time.monotonic() - started)
 
     def transcribe(self, pcm: bytes, stop: threading.Event) -> Future:
@@ -137,18 +173,21 @@ class LocalEngine:
         started = time.monotonic()
         segments = split_segments(pcm)
         text = ""
+        silent = 0
         for segment in segments:
             if stop.is_set():
                 return ""
+            if not _has_speech(self._vad, segment):
+                silent += 1
+                continue
             stream = self._recognizer.create_stream()
-            stream.accept_waveform(
-                AUDIO_SAMPLE_RATE, array.array("f", [s / 32768 for s in _samples(segment)])
-            )
+            stream.accept_waveform(AUDIO_SAMPLE_RATE, _floats(segment))
             self._recognizer.decode_stream(stream)
             text = _join(text, stream.result.text.strip())
         logger.info(
-            "Local ASR recognized %.1f s of audio in %d segment(s) in %.1f s",
-            len(pcm) / (AUDIO_SAMPLE_RATE * 2), len(segments), time.monotonic() - started,
+            "Local ASR processed %.1f s of audio in %d segment(s), %d without speech, in %.1f s",
+            len(pcm) / (AUDIO_SAMPLE_RATE * 2), len(segments), silent,
+            time.monotonic() - started,
         )
         return text
 
@@ -200,7 +239,7 @@ class LocalRecognitionSession:
         # A failed load is reported here before any recognition queued after it.
         error = "engine closed" if loading.cancelled() else loading.exception()
         if error is not None:
-            logger.error("Local ASR unavailable (model: %s): %r", model_dir(), error)
+            logger.error("Local ASR unavailable (models: %s): %r", models_dir(), error)
             self._callbacks.failed(SessionFault.LOCAL_UNAVAILABLE)
 
     def _on_recognized(self, recognition: Future) -> None:

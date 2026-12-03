@@ -243,9 +243,11 @@ Steam 注入的按键和物理键盘都能识别，无需额外权限。
    ```
 
    不用 make 时，把
-   [模型压缩包](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2)
+   [识别模型压缩包](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2)
    解压到 `~/.local/share/doubao-murmur/models/`（设置了 `XDG_DATA_HOME` 时为其下的
-   `doubao-murmur/models/`）。
+   `doubao-murmur/models/`），并把
+   [语音检测模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx)
+   `silero_vad.onnx` 放到同一目录。
 3. 在控制面板的 **识别方式** 中选择 **本地识别**。
 
 快捷键和粘贴与在线识别相同，区别如下：
@@ -256,7 +258,9 @@ Steam 注入的按键和物理键盘都能识别，无需额外权限。
   30 秒约 4.4 秒，60 秒约 10 秒。超过 20 秒的录音在停顿处切成多段依次识别。
   Steam Deck 等较慢的 CPU 会明显更慢。
 - 模型加载后约占 1.2 GB 内存，识别后约 2–3 GB 并保持；切回豆包或退出应用时释放。
-- 纯静音不会产生文字，但较明显的背景噪声偶尔会被识别成一两个字。
+- 只有背景声、没有说话的录音不会被识别（模型对纯噪声会编出整句话）：每段识别前先用
+  Silero VAD 检测人声，没听到就跳过，提示“未收到识别文字”。不到 1 秒的极短语音偶尔也会
+  被当成没说话，重说一次即可。
 - 缺少 sherpa-onnx 或模型文件时，录音会立即结束并提示“本地识别不可用”；
   日志中 `Local ASR unavailable` 一行给出模型路径和原因。
 
@@ -362,7 +366,7 @@ Bluefin 等定制版默认带这个扩展。没有托盘时，再执行一次
   `asr_client.py` 的 WebSocket 和音频缓冲。停录前尚未连上时，保留已收音频。
 - `local_recognition.py` 是本地实现：`LocalEngine` 持有模型和唯一的推理线程，
   加载是该线程上的第一个任务，之后的识别自然排在其后；`LocalRecognitionSession`
-  录音时只缓冲音频，停录后整段识别，超过 20 秒的录音在停顿处切分。
+  录音时只缓冲音频，停录后整段识别，超过 20 秒的录音在停顿处切分，VAD 没听到人声的段落跳过。
 - 后端选择集中在 `DoubaoMurmurApp._create_recognition_session()`，依据
   `settings.json` 中的 `recognition_backend`（控制面板 **识别方式**），默认豆包。
   新增后端时在这里返回它的会话，并在 `config.RECOGNITION_BACKENDS` 和控制面板中加入选项。
