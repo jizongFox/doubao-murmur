@@ -14,11 +14,12 @@ from doubao_murmur.config import (
     RECORDING_MODE_HOLD,
     RECORDING_MODE_TOGGLE,
     WSS_BASE_URL,
+    Settings,
     get_config_dir,
     get_params_path,
     get_settings_path,
-    load_recording_mode,
-    save_recording_mode,
+    load_settings,
+    save_settings,
 )
 
 
@@ -55,14 +56,23 @@ def test_get_params_path(tmp_path, monkeypatch):
 def test_recording_mode_defaults_and_persists(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
 
-    assert load_recording_mode() == RECORDING_MODE_TOGGLE
+    assert load_settings().recording_mode == RECORDING_MODE_TOGGLE
 
-    save_recording_mode(RECORDING_MODE_HOLD)
-    assert load_recording_mode() == RECORDING_MODE_HOLD
+    save_settings(Settings(recording_mode=RECORDING_MODE_HOLD))
+    assert load_settings().recording_mode == RECORDING_MODE_HOLD
 
 
-def test_invalid_recording_mode_falls_back_to_toggle(tmp_path, monkeypatch):
+@pytest.mark.parametrize("content", ['{"recording_mode": "unknown"}', "[]", "{"])
+def test_invalid_settings_fall_back_to_defaults(tmp_path, monkeypatch, content):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    get_settings_path().write_text('{"recording_mode": "unknown"}')
+    get_settings_path().write_text(content)
 
-    assert load_recording_mode() == RECORDING_MODE_TOGGLE
+    assert load_settings() == Settings()
+
+
+def test_unknown_setting_is_not_saved(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+
+    with pytest.raises(ValueError):
+        save_settings(Settings(recording_mode="unknown"))
+    assert not get_settings_path().exists()

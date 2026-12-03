@@ -6,6 +6,7 @@ Mirrors the fixed parameters from the macOS DoubaoASRClient.swift.
 import json
 import logging
 import os
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,13 @@ RECORDING_MODE_HOLD = "hold"
 RECORDING_MODES = {RECORDING_MODE_TOGGLE, RECORDING_MODE_HOLD}
 
 
+@dataclass(frozen=True)
+class Settings:
+    """User choices stored in settings.json."""
+
+    recording_mode: str = RECORDING_MODE_TOGGLE
+
+
 def get_config_dir() -> Path:
     """Get the XDG config directory for the app."""
     config_home = os.environ.get(
@@ -93,27 +101,27 @@ def get_settings_path() -> Path:
     return get_config_dir() / SETTINGS_FILE
 
 
-def load_recording_mode() -> str:
-    """Load the recording mode, preserving toggle as the default."""
+def load_settings() -> Settings:
+    """Load settings; a missing or invalid value keeps its default."""
     path = get_settings_path()
     if not path.exists():
-        return RECORDING_MODE_TOGGLE
+        return Settings()
     try:
-        mode = json.loads(path.read_text(encoding="utf-8")).get(
-            "recording_mode"
-        )
-        if mode in RECORDING_MODES:
-            return mode
+        data = json.loads(path.read_text(encoding="utf-8"))
+        mode = data.get("recording_mode")
     except (OSError, ValueError, AttributeError) as e:
         logger.warning("Could not load settings: %s", e)
-    return RECORDING_MODE_TOGGLE
+        return Settings()
+    return Settings(
+        recording_mode=mode if mode in RECORDING_MODES else RECORDING_MODE_TOGGLE,
+    )
 
 
-def save_recording_mode(mode: str) -> None:
-    """Persist the selected recording mode."""
-    if mode not in RECORDING_MODES:
-        raise ValueError(f"Unknown recording mode: {mode}")
-    data = json.dumps({"recording_mode": mode}, indent=2)
+def save_settings(settings: Settings) -> None:
+    """Persist every setting together so no writer drops another's value."""
+    if settings.recording_mode not in RECORDING_MODES:
+        raise ValueError(f"Unknown recording mode: {settings.recording_mode}")
+    data = json.dumps(asdict(settings), indent=2)
     get_settings_path().write_text(data, encoding="utf-8")
 
 
