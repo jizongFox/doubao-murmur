@@ -1,0 +1,225 @@
+"""Local recognition with a scripted recognizer instead of sherpa-onnx."""
+
+import array
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+pytest.importorskip("gi")
+
+from doubao_murmur import local_recognition as local, transcription
+from doubao_murmur.app_state import AppState, LoginStatus, RecordingState
+from doubao_murmur.config import AUDIO_SAMPLE_RATE, SESSION_NOTICE_DURATION
+from doubao_murmur.session_status import ConnectionPhase, SessionFault
+from tests.test_transcription import FakeGLib
+
+
+def tone(seconds, amplitude=16384):
+    return array.array("h", [amplitude] * round(seconds * AUDIO_SAMPLE_RATE)).tobytes()
+
+
+def duration(pcm):
+    return len(pcm) / (AUDIO_SAMPLE_RATE * 2)
+
+
+class FakeStream:
+    def accept_waveform(self, rate, samples):
+        self.rate, self.samples = rate, samples
+
+
+class FakeRecognizer:
+    """Return scripted text per segment; optionally hold each decode at a gate."""
+
+    def __init__(self):
+        self.texts = []
+        self.decoded = []  # (seconds, first sample) per segment
+        self.error = None
+        self.gate = None
+        self.decoding = threading.Event()
+
+    def create_stream(self):
+        return FakeStream()
+
+    def decode_stream(self, stream):
+        self.decoding.set()
+        if self.gate is not None:
+            assert self.gate.wait(5)
+        if self.error is not None:
+            raise self.error
+        assert stream.rate == AUDIO_SAMPLE_RATE
+        self.decoded.append((len(stream.samples) / stream.rate, stream.samples[0]))
+        stream.result = SimpleNamespace(text=self.texts.pop(0))
+
+
+@pytest.fixture
+def recorder(monkeypatch):
+    glib = FakeGLib()
+    monkeypatch.setattr(transcription, "GLib", glib)
+    monkeypatch.setattr(local, "GLib", glib)
+    monkeypatch.setattr(transcription.time, "monotonic", lambda: glib.now / 1000)
+    audio = Mock()
+    monkeypatch.setattr(transcription, "AudioCapture", lambda: audio)
+    recognizer = FakeRecognizer()
+    loads, load_failures = [], []
+
+    def create_recognizer():
+        loads.append(recognizer)
+        if load_failures:
+            raise load_failures.pop(0)
+        return recognizer
+
+    monkeypatch.setattr(local, "_create_recognizer", create_recognizer)
+    engine = local.LocalEngine()
+    state = AppState()
+    state.login_status = LoginStatus.NOT_LOGGED_IN
+    manager = transcription.TranscriptionManager(
+        state, lambda callbacks: local.LocalRecognitionSession(callbacks, engine)
+    )
+    manager.on_paste = Mock()
+    manager.on_copy = Mock()
+    manager.on_overlay_hide = Mock()
+
+    def speak(pcm):
+        audio.start.call_args.kwargs["on_audio_data"](pcm)
+
+    def settle():
+        # Engine callbacks run before its next job; theirs then post to GTK.
+        engine._executor.submit(lambda: None).result(5)
+        glib.advance(0)
+
+    yield SimpleNamespace(
+        manager=manager, state=state, glib=glib, audio=audio, recognizer=recognizer,
+        loads=loads, load_failures=load_failures, speak=speak, settle=settle,
+    )
+    engine.close()
+
+
+def record(recorder, pcm):
+    recorder.manager.handle_start()
+    recorder.speak(pcm)
+    recorder.manager.handle_stop()
+    recorder.settle()
+
+
+def test_recording_is_recognized_after_input_ends_without_login(recorder):
+    recorder.recognizer.texts = ["本地识别的全文\n"]
+    recorder.manager.handle_start()
+    assert recorder.state.recording_state == RecordingState.RECORDING
+    recorder.speak(tone(1))
+    recorder.speak(tone(0.5))
+    recorder.settle()
+
+    recorder.manager.handle_stop()
+    assert recorder.state.recording_state == RecordingState.STOPPING
+    assert recorder.state.session_status.phase == ConnectionPhase.RECOGNIZING
+    recorder.settle()
+
+    recorder.manager.on_paste.assert_called_once_with("本地识别的全文")
+    assert recorder.recognizer.decoded == [(1.5, 0.5)]
+    assert recorder.state.recording_state == RecordingState.IDLE
+    assert recorder.state.login_status == LoginStatus.NOT_LOGGED_IN
+
+
+def test_model_loads_once_for_later_recordings(recorder):
+    recorder.recognizer.texts = ["第一次", "第二次"]
+    record(recorder, tone(1))
+    record(recorder, tone(1))
+
+    assert len(recorder.loads) == 1
+    assert [call.args for call in recorder.manager.on_paste.call_args_list] == [
+        ("第一次",), ("第二次",),
+    ]
+
+
+def test_unavailable_model_ends_recording_at_once_and_is_retried(recorder):
+    recorder.load_failures.append(ModuleNotFoundError("No module named 'sherpa_onnx'"))
+    recorder.manager.handle_start()
+    recorder.speak(tone(1))
+    recorder.settle()
+
+    assert recorder.state.recording_state == RecordingState.IDLE
+    assert recorder.state.session_status.fault == SessionFault.LOCAL_UNAVAILABLE
+    recorder.audio.stop.assert_called_once()
+    recorder.manager.on_paste.assert_not_called()
+
+    recorder.recognizer.texts = ["模型已就绪"]
+    record(recorder, tone(1))
+    assert len(recorder.loads) == 2
+    recorder.manager.on_paste.assert_called_once_with("模型已就绪")
+
+
+@pytest.mark.parametrize("text, fault", [
+    ("", SessionFault.NO_TEXT),
+    (None, SessionFault.RECOGNITION),
+])
+def test_empty_or_failed_recognition_shows_notice_without_pasting(recorder, text, fault):
+    if text is None:
+        recorder.recognizer.error = RuntimeError("decoder failed")
+    else:
+        recorder.recognizer.texts = [text]
+    record(recorder, tone(1))
+
+    assert recorder.state.session_status.fault == fault
+    assert recorder.state.recording_state == RecordingState.IDLE
+    recorder.manager.on_paste.assert_not_called()
+    recorder.glib.advance(int(SESSION_NOTICE_DURATION * 1000))
+    recorder.manager.on_overlay_hide.assert_called_once()
+
+
+def test_cancel_skips_remaining_segments_and_frees_engine_for_next_recording(recorder):
+    recorder.recognizer.texts = ["被取消的第一段", "下一次录音"]
+    recorder.recognizer.gate = threading.Event()
+    recorder.manager.handle_start()
+    recorder.speak(tone(45))  # three segments
+    recorder.manager.handle_stop()
+    assert recorder.recognizer.decoding.wait(5)
+
+    recorder.manager.handle_cancel()
+    recorder.recognizer.gate.set()
+    recorder.settle()
+    assert len(recorder.recognizer.decoded) == 1
+    assert recorder.state.recording_state == RecordingState.IDLE
+    assert recorder.state.session_status.fault is None
+    recorder.manager.on_paste.assert_not_called()
+
+    record(recorder, tone(1))
+    recorder.manager.on_paste.assert_called_once_with("下一次录音")
+
+
+@pytest.mark.parametrize("texts, expected", [
+    (["第一段。", "第二段"], "第一段。第二段"),
+    (["First part.", "second part"], "First part. second part"),
+    (["English ends", "中文开头"], "English ends中文开头"),
+])
+def test_long_recording_joins_segment_transcripts(recorder, texts, expected):
+    recorder.recognizer.texts = list(texts)
+    record(recorder, tone(30))
+
+    recorder.manager.on_paste.assert_called_once_with(expected)
+
+
+def test_short_audio_is_one_segment():
+    pcm = tone(local.MAX_SEGMENT_SECONDS)
+    assert local.split_segments(pcm) == [pcm]
+
+
+def test_long_audio_is_cut_inside_pauses_not_between_words():
+    # Quiet pauses at 16.0-16.7 s and 35.4-36.1 s. The digital silence at
+    # 19.0 s is quieter than either, but it is one frame between two words.
+    pause = tone(0.7, amplitude=100)
+    pcm = bytearray(tone(16) + pause + tone(18.7) + pause + tone(10))
+    between_words = round(19.0 * AUDIO_SAMPLE_RATE) * 2
+    pcm[between_words:between_words + local._FRAME_BYTES] = tone(0.1, amplitude=0)
+    pcm = bytes(pcm)
+
+    segments = local.split_segments(pcm)
+
+    assert b"".join(segments) == pcm
+    assert all(duration(s) <= local.MAX_SEGMENT_SECONDS for s in segments)
+    first_cut = duration(segments[0])
+    second_cut = first_cut + duration(segments[1])
+    assert 16.0 < first_cut < 16.7
+    assert 35.4 < second_cut < 36.1
+    assert len(segments) == 3

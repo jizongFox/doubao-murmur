@@ -77,6 +77,7 @@ _FAULT_TEXT = {
     SessionFault.SERVICE: "识别服务报错，请稍后重试",
     SessionFault.AUTH: "登录已失效，请重新登录",
     SessionFault.RECOGNITION: "语音识别失败，请重试",
+    SessionFault.LOCAL_UNAVAILABLE: "本地识别不可用，请检查 sherpa-onnx 和模型文件",
     SessionFault.NO_TEXT: "未收到识别文字，请检查麦克风或重试",
 }
 
@@ -95,6 +96,8 @@ def diagnostic_text(status: SessionStatus, now: float) -> str:
             return f"已连接 · 等待首个服务响应 {elapsed} 秒"
         age_ms = max(0, int((now - status.last_response_at) * 1000))
         return f"已连接 · 最近服务响应 {age_ms} ms 前"
+    if status.phase == ConnectionPhase.RECOGNIZING:
+        return f"正在本地识别 · 已等待 {elapsed} 秒"
     return ""
 
 

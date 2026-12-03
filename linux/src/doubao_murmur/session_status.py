@@ -14,6 +14,7 @@ class ConnectionPhase(Enum):
     PARAMETERS = "parameters"
     CONNECTING = "connecting"
     CONNECTED = "connected"
+    RECOGNIZING = "recognizing"
     CLOSED = "closed"
 
 
@@ -29,6 +30,7 @@ class SessionFault(Enum):
     SERVICE = "service"
     AUTH = "auth"
     RECOGNITION = "recognition"
+    LOCAL_UNAVAILABLE = "local_unavailable"
     NO_TEXT = "no_text"
 
 
