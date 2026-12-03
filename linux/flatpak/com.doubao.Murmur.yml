@@ -70,7 +70,9 @@ modules:
 
   # Python dependencies. Network access during build is enabled in
   # build-args, so this manifest is for local builds (Flathub submission
-  # would need pinned wheel sources instead).
+  # would need pinned wheel sources instead). sherpa-onnx (~14 MB) runs the
+  # optional local recognition; its ~900 MB model is not bundled, see the
+  # Linux README.
   - name: python-deps
     buildsystem: simple
     build-options:
@@ -78,7 +80,7 @@ modules:
         - --share=network
     build-commands:
       - pip3 install --no-cache-dir --prefix=/app
-        websockets sounddevice python-xlib
+        websockets sounddevice python-xlib 'sherpa-onnx>=2.0.3'
 
   # wl-clipboard: wl-copy/wl-paste bundled in the sandbox. On Wayland the
   # compositor refuses clipboard writes from windows without keyboard

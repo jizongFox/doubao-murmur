@@ -1,4 +1,4 @@
-.PHONY: install run test clean deb flatpak-build flatpak-install
+.PHONY: install run test clean deb flatpak-build flatpak-install local-model
 
 # Install Python dependencies
 install:
@@ -26,6 +26,16 @@ flatpak-build:
 # Build and install locally for the current user
 flatpak-install:
 	$(FLATPAK_BUILDER) --force-clean --user --install build-dir flatpak/com.doubao.Murmur.yml
+
+# Download the local recognition model (~900 MB). For Flatpak, pass
+#   MODELS_DIR=$HOME/.var/app/com.doubao.Murmur/data/doubao-murmur/models
+LOCAL_MODEL = sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25
+MODELS_DIR ?= $(or $(XDG_DATA_HOME),$(HOME)/.local/share)/doubao-murmur/models
+
+local-model:
+	mkdir -p "$(MODELS_DIR)"
+	curl -fL https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$(LOCAL_MODEL).tar.bz2 \
+		| tar xj -C "$(MODELS_DIR)"
 
 # Clean build artifacts
 clean:
