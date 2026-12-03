@@ -1,8 +1,9 @@
 """Offline recognition with Qwen3-ASR through sherpa-onnx.
 
-A recording stays in memory and is recognized after input ends; segments in
-which Silero VAD hears no speech are skipped. Nothing is sent over the
-network, and no Doubao login is needed.
+Text is previewed while the user speaks: audio is made final in chunks of at
+most CHUNK_SECONDS, and the unfinished rest is recognized again for each
+preview. Chunks in which Silero VAD hears no speech are skipped. Nothing is
+sent over the network, and no Doubao login is needed.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import threading
 import time
 import unicodedata
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 from gi.repository import GLib
@@ -26,9 +28,13 @@ logger = logging.getLogger(__name__)
 
 MODEL_NAME = "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
 VAD_MODEL = "silero_vad.onnx"
-NUM_THREADS = 4  # On a 24-thread CPU, 8 threads were barely faster and 12 slower.
 
-# Segments without speech are skipped: from a few seconds of room tone alone
+# Previews run back to back while the user speaks. With 4 threads they kept
+# 6.3 cores busy (onnxruntime threads spin between operators); 2 threads used
+# 2.3 cores and refreshed almost as often (median 0.97 s vs 0.84 s).
+NUM_THREADS = 2
+
+# Chunks without speech are skipped: from a few seconds of room tone alone
 # the decoder wrote whole sentences (3 of 21 such recordings). Mixed with room
 # tone, Silero at 0.25 passed none of 72 noise-only clips and missed only
 # clipped sub-second fragments; its default 0.5 missed more, 0.2 let room
@@ -37,18 +43,24 @@ VAD_THRESHOLD = 0.25
 VAD_MIN_SPEECH_SECONDS = 0.1
 _VAD_WINDOW = 512  # samples per Silero window at 16 kHz
 
-# Decoding time and retained memory grow faster than the audio: on a Core
-# Ultra 9 one 60 s pass took 15 s and left ~4.5 GB resident, a 20 s pass 2.5 s
-# and ~2.4 GB. The KV cache also needs ~13 tokens per second of audio, so
-# longer recordings are cut in the quietest 700 ms near each limit. A single
-# quiet frame can sit at the edge of a word in noisy audio; a window cannot.
-MAX_SEGMENT_SECONDS = 20
-SPLIT_SEARCH_SECONDS = 5
-MAX_TOTAL_LEN = 1024  # prompt + 20 s of audio (~260 tokens) + transcript
-MAX_NEW_TOKENS = 512
+# Decoding time and retained memory grow faster than the audio (one 60 s pass
+# took 15 s and left ~4.5 GB resident), and each preview recognizes again all
+# audio not yet final. So audio is made final in chunks of at most 6 s while
+# recording: with 10 s chunks, previews of fast English speech fell up to 6 s
+# behind and 4.7 s of work remained after input ended; 6 s chunks kept those
+# near 3 s and 1.7 s with comparable transcripts. Chunks are cut in the quietest
+# 700 ms of their last 3 s: a single quiet frame can sit at the edge of a word
+# in noisy audio; a window cannot.
+CHUNK_SECONDS = 6
+SPLIT_SEARCH_SECONDS = 3
+MAX_TOTAL_LEN = 512  # KV cache: prompt + 6 s of audio (~80 tokens) + text
+MAX_NEW_TOKENS = 256
+PREVIEW_INTERVAL_MS = 250  # from one preview finishing to the next starting
 
 _FRAME_BYTES = AUDIO_SAMPLE_RATE // 10 * 2  # 100 ms of PCM16
 _PAUSE_FRAMES = 3  # frames on each side of a cut, i.e. a 700 ms window
+_CHUNK_BYTES = CHUNK_SECONDS * 10 * _FRAME_BYTES
+_RECENT_BYTES = 15 * _FRAME_BYTES  # previews wait while the last 1.5 s has no speech
 
 
 def models_dir() -> Path:
@@ -80,26 +92,20 @@ def _create_models():
     return recognizer, sherpa_onnx.VoiceActivityDetector(config)
 
 
-def split_segments(pcm: bytes) -> list[bytes]:
-    """Cut 16 kHz PCM16 into segments of at most MAX_SEGMENT_SECONDS."""
-    limit = MAX_SEGMENT_SECONDS * 10  # frames
+def _find_cut(pcm: bytes) -> int:
+    """Return where to end a chunk of 16 kHz PCM16 longer than CHUNK_SECONDS."""
+    limit = CHUNK_SECONDS * 10  # frames
     first = limit - SPLIT_SEARCH_SECONDS * 10
-    segments = []
-    while len(pcm) > limit * _FRAME_BYTES:
-        energy = {
-            frame: _energy(pcm[frame * _FRAME_BYTES:(frame + 1) * _FRAME_BYTES])
-            for frame in range(first - _PAUSE_FRAMES, limit)
-        }
+    energy = {
+        frame: _energy(pcm[frame * _FRAME_BYTES:(frame + 1) * _FRAME_BYTES])
+        for frame in range(first - _PAUSE_FRAMES, limit)
+    }
 
-        def pause_energy(center):
-            return sum(energy[f] for f in range(center - _PAUSE_FRAMES, center + _PAUSE_FRAMES + 1))
+    def pause_energy(center):
+        return sum(energy[f] for f in range(center - _PAUSE_FRAMES, center + _PAUSE_FRAMES + 1))
 
-        center = min(range(first, limit - _PAUSE_FRAMES), key=pause_energy)
-        cut = center * _FRAME_BYTES + _FRAME_BYTES // 2
-        segments.append(pcm[:cut])
-        pcm = pcm[cut:]
-    segments.append(pcm)
-    return segments
+    center = min(range(first, limit - _PAUSE_FRAMES), key=pause_energy)
+    return center * _FRAME_BYTES + _FRAME_BYTES // 2
 
 
 def _samples(pcm: bytes) -> array.array:
@@ -129,7 +135,7 @@ def _has_speech(vad, pcm: bytes) -> bool:
 
 
 def _join(left: str, right: str) -> str:
-    """Join segment transcripts with a space unless a CJK character meets it."""
+    """Join chunk transcripts with a space unless a CJK character meets it."""
     if not left or not right:
         return left or right
     wide = ("W", "F")
@@ -139,8 +145,17 @@ def _join(left: str, right: str) -> str:
     return f"{left} {right}"
 
 
+@dataclass
+class _Progress:
+    """How far one recording is recognized; used only on the engine thread."""
+
+    text: str = ""      # final text of the audio before `committed`
+    committed: int = 0  # bytes of audio made final
+    previewed: int = 0  # bytes of audio at the last preview
+
+
 class LocalEngine:
-    """Own the recognizer and the only thread that loads or runs it.
+    """Own the models and the only thread that loads or runs them.
 
     Methods are called on GTK. Loading is the first job on the engine thread,
     so recognition queued after it never needs a separate readiness check.
@@ -165,47 +180,70 @@ class LocalEngine:
         self._recognizer, self._vad = _create_models()
         logger.info("Local ASR model loaded in %.1f s", time.monotonic() - started)
 
-    def transcribe(self, pcm: bytes, stop: threading.Event) -> Future:
-        """Queue 16 kHz mono PCM16; setting stop skips segments not yet started."""
-        return self._executor.submit(self._transcribe, pcm, stop)
+    def preview(self, progress: _Progress, pcm: bytes, stop: threading.Event) -> Future:
+        """Queue a preview of 16 kHz mono PCM16: the text so far, or None if unchanged."""
+        return self._executor.submit(self._preview, progress, pcm, stop)
 
-    def _transcribe(self, pcm: bytes, stop: threading.Event) -> str:
+    def finish(self, progress: _Progress, pcm: bytes, stop: threading.Event) -> Future:
+        """Queue the final text; setting stop skips chunks not yet started."""
+        return self._executor.submit(self._finish, progress, pcm, stop)
+
+    def _preview(self, progress: _Progress, pcm: bytes, stop: threading.Event) -> str | None:
+        recent = pcm[max(progress.committed, len(pcm) - _RECENT_BYTES):]
+        if stop.is_set() or len(pcm) == progress.previewed or not _has_speech(self._vad, recent):
+            return None
+        progress.previewed = len(pcm)
+        self._commit_chunks(progress, pcm, stop)
+        return _join(progress.text, self._recognize(pcm[progress.committed:]))
+
+    def _finish(self, progress: _Progress, pcm: bytes, stop: threading.Event) -> str:
         started = time.monotonic()
-        segments = split_segments(pcm)
-        text = ""
-        silent = 0
-        for segment in segments:
-            if stop.is_set():
-                return ""
-            if not _has_speech(self._vad, segment):
-                silent += 1
-                continue
-            stream = self._recognizer.create_stream()
-            stream.accept_waveform(AUDIO_SAMPLE_RATE, _floats(segment))
-            self._recognizer.decode_stream(stream)
-            text = _join(text, stream.result.text.strip())
+        pending = len(pcm) - progress.committed
+        self._commit_chunks(progress, pcm, stop)
+        if stop.is_set():
+            return ""
+        text = _join(progress.text, self._recognize(pcm[progress.committed:]))
         logger.info(
-            "Local ASR processed %.1f s of audio in %d segment(s), %d without speech, in %.1f s",
-            len(pcm) / (AUDIO_SAMPLE_RATE * 2), len(segments), silent,
+            "Local ASR finished %.1f s of audio: %.1f s left after input ended took %.1f s",
+            len(pcm) / (AUDIO_SAMPLE_RATE * 2), pending / (AUDIO_SAMPLE_RATE * 2),
             time.monotonic() - started,
         )
         return text
 
+    def _commit_chunks(self, progress: _Progress, pcm: bytes, stop: threading.Event) -> None:
+        """Make audio final chunk by chunk while more than CHUNK_SECONDS is pending."""
+        while len(pcm) - progress.committed > _CHUNK_BYTES and not stop.is_set():
+            pending = pcm[progress.committed:]
+            cut = _find_cut(pending)
+            progress.text = _join(progress.text, self._recognize(pending[:cut]))
+            progress.committed += cut
+
+    def _recognize(self, pcm: bytes) -> str:
+        if not _has_speech(self._vad, pcm):
+            return ""
+        stream = self._recognizer.create_stream()
+        stream.accept_waveform(AUDIO_SAMPLE_RATE, _floats(pcm))
+        self._recognizer.decode_stream(stream)
+        return stream.result.text.strip()
+
     def close(self) -> None:
-        """Cancel queued work; a running segment finishes on the engine thread."""
+        """Cancel queued work; a running chunk finishes on the engine thread."""
         self._executor.shutdown(wait=False, cancel_futures=True)
 
 
 class LocalRecognitionSession:
-    """Keep one recording in memory and recognize it once input ends."""
+    """Recognize one recording, previewing its text while it is recorded."""
 
     def __init__(self, callbacks: RecognitionCallbacks, engine: LocalEngine) -> None:
         self._callbacks = callbacks
         self._engine = engine
         self._audio = bytearray()
         self._audio_lock = threading.Lock()
+        self._progress = _Progress()
         self._stop = threading.Event()
+        self._preview_timer: int | None = None
         self._recognition: Future | None = None
+        self._input_ended = False
         self._closed = False
 
     def _on_main(self, callback):
@@ -221,19 +259,53 @@ class LocalRecognitionSession:
         # Speech is buffered while the model loads, so recording starts at once.
         self._engine.load().add_done_callback(self._on_main(self._on_loaded))
         self._callbacks.ready()
+        self._schedule_preview()
 
     def send_audio(self, pcm: bytes) -> None:
         with self._audio_lock:
             self._audio += pcm
 
-    def finish(self) -> None:
+    def _recorded(self) -> bytes:
         with self._audio_lock:
-            pcm = bytes(self._audio)
+            return bytes(self._audio)
+
+    def _schedule_preview(self) -> None:
+        # Previews are chained, so a slow one delays the next instead of queuing more.
+        self._preview_timer = GLib.timeout_add(PREVIEW_INTERVAL_MS, self._request_preview)
+
+    def _request_preview(self) -> bool:
+        self._preview_timer = None
+        self._engine.preview(self._progress, self._recorded(), self._stop).add_done_callback(
+            self._on_main(self._on_preview)
+        )
+        return GLib.SOURCE_REMOVE
+
+    def _on_preview(self, preview: Future) -> None:
+        if self._input_ended:
+            return  # The final text replaces any preview.
+        try:
+            text = preview.result()
+        except Exception:
+            logger.exception("Local ASR preview failed")
+            self._callbacks.failed(SessionFault.RECOGNITION)
+            return
+        if text is not None:
+            self._callbacks.result(text)
+        self._schedule_preview()
+
+    def finish(self) -> None:
+        self._input_ended = True
+        self._cancel_preview()
         self._callbacks.progress(
             SessionStatus(phase=ConnectionPhase.RECOGNIZING, phase_since=time.monotonic())
         )
-        self._recognition = self._engine.transcribe(pcm, self._stop)
+        self._recognition = self._engine.finish(self._progress, self._recorded(), self._stop)
         self._recognition.add_done_callback(self._on_main(self._on_recognized))
+
+    def _cancel_preview(self) -> None:
+        if self._preview_timer is not None:
+            GLib.source_remove(self._preview_timer)
+            self._preview_timer = None
 
     def _on_loaded(self, loading: Future) -> None:
         # A failed load is reported here before any recognition queued after it.
@@ -255,5 +327,6 @@ class LocalRecognitionSession:
     def close(self) -> None:
         self._closed = True
         self._stop.set()
+        self._cancel_preview()
         if self._recognition is not None:
             self._recognition.cancel()

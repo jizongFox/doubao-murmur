@@ -38,12 +38,32 @@ class FakeStream:
         self.rate, self.samples = rate, samples
 
 
+class LockedGLib(FakeGLib):
+    """FakeGLib that the engine thread can post callbacks to."""
+
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.RLock()
+
+    def timeout_add(self, *args):
+        with self.lock:
+            return super().timeout_add(*args)
+
+    def source_remove(self, source_id):
+        with self.lock:
+            return super().source_remove(source_id)
+
+    def advance(self, milliseconds):
+        with self.lock:
+            return super().advance(milliseconds)
+
+
 class FakeRecognizer:
-    """Return scripted text per segment; optionally hold each decode at a gate."""
+    """Return scripted text per chunk; optionally hold each decode at a gate."""
 
     def __init__(self):
         self.texts = []
-        self.decoded = []  # (seconds, first sample) per segment
+        self.decoded = []  # (seconds, first sample) per chunk
         self.error = None
         self.gate = None
         self.decoding = threading.Event()
@@ -87,7 +107,7 @@ class FakeVad:
 
 @pytest.fixture
 def recorder(monkeypatch):
-    glib = FakeGLib()
+    glib = LockedGLib()
     monkeypatch.setattr(transcription, "GLib", glib)
     monkeypatch.setattr(local, "GLib", glib)
     monkeypatch.setattr(transcription.time, "monotonic", lambda: glib.now / 1000)
@@ -121,9 +141,16 @@ def recorder(monkeypatch):
         engine._executor.submit(lambda: None).result(5)
         glib.advance(0)
 
+    def preview():
+        glib.advance(local.PREVIEW_INTERVAL_MS)
+        settle()
+
+    shown = []
+    state.connect("transcription-text-changed", lambda _state, text: shown.append(text))
     yield SimpleNamespace(
         manager=manager, state=state, glib=glib, audio=audio, recognizer=recognizer,
         loads=loads, load_failures=load_failures, speak=speak, settle=settle,
+        preview=preview, shown=shown,
     )
     engine.close()
 
@@ -200,11 +227,11 @@ def test_empty_or_failed_recognition_shows_notice_without_pasting(recorder, text
     recorder.manager.on_overlay_hide.assert_called_once()
 
 
-def test_cancel_skips_remaining_segments_and_frees_engine_for_next_recording(recorder):
+def test_cancel_skips_remaining_chunks_and_frees_engine_for_next_recording(recorder):
     recorder.recognizer.texts = ["被取消的第一段", "下一次录音"]
     recorder.recognizer.gate = threading.Event()
     recorder.manager.handle_start()
-    recorder.speak(tone(45))  # three segments
+    recorder.speak(tone(4 * local.CHUNK_SECONDS))  # several chunks
     recorder.manager.handle_stop()
     assert recorder.recognizer.decoding.wait(5)
 
@@ -228,12 +255,13 @@ def test_recording_without_speech_is_not_recognized(recorder):
     recorder.manager.on_paste.assert_not_called()
 
 
-def test_long_recording_skips_segments_without_speech(recorder):
-    recorder.recognizer.texts = ["只有前半段在说话"]
-    record(recorder, tone(15) + tone(15, amplitude=1000))
+def test_long_recording_skips_chunks_without_speech(recorder):
+    recorder.recognizer.texts = ["只有开头在说话"]
+    speech = local.CHUNK_SECONDS - local.SPLIT_SEARCH_SECONDS + 1  # the first cut follows it
+    record(recorder, tone(speech) + tone(2 * local.CHUNK_SECONDS, amplitude=1000))
 
     assert len(recorder.recognizer.decoded) == 1
-    recorder.manager.on_paste.assert_called_once_with("只有前半段在说话")
+    recorder.manager.on_paste.assert_called_once_with("只有开头在说话")
 
 
 @pytest.mark.parametrize("texts, expected", [
@@ -241,11 +269,93 @@ def test_long_recording_skips_segments_without_speech(recorder):
     (["First part.", "second part"], "First part. second part"),
     (["English ends", "中文开头"], "English ends中文开头"),
 ])
-def test_long_recording_joins_segment_transcripts(recorder, texts, expected):
+def test_long_recording_joins_chunk_transcripts(recorder, texts, expected):
     recorder.recognizer.texts = list(texts)
-    record(recorder, tone(30))
+    record(recorder, tone(local.CHUNK_SECONDS + 2))
 
     recorder.manager.on_paste.assert_called_once_with(expected)
+
+
+def test_previews_show_text_while_recording_and_final_text_replaces_them(recorder):
+    recorder.recognizer.texts = ["预览一", "预览二", "最终全文"]
+    recorder.manager.handle_start()
+    recorder.speak(tone(2))
+    recorder.preview()
+    assert recorder.state.transcription_text == "预览一"
+    assert recorder.state.recording_state == RecordingState.RECORDING
+    recorder.speak(tone(1))
+    recorder.preview()
+    assert recorder.state.transcription_text == "预览二"
+
+    recorder.manager.handle_stop()
+    recorder.settle()
+    recorder.manager.on_paste.assert_called_once_with("最终全文")
+    assert [seconds for seconds, _ in recorder.recognizer.decoded] == [2.0, 3.0, 3.0]
+
+
+def test_previews_wait_while_no_speech_is_heard(recorder):
+    recorder.recognizer.texts = ["开始说话了"]
+    recorder.manager.handle_start()
+    recorder.speak(tone(2, amplitude=1000))
+    recorder.preview()
+    recorder.preview()
+    assert recorder.recognizer.decoded == []
+
+    recorder.speak(tone(1))
+    recorder.preview()
+    assert recorder.state.transcription_text == "开始说话了"
+
+
+def test_long_recording_finalizes_chunks_while_recording(recorder):
+    recorder.recognizer.texts = ["第一段", "预览", "结尾"]
+    recorder.manager.handle_start()
+    recorder.speak(tone(local.CHUNK_SECONDS + 2))
+    recorder.preview()
+    assert recorder.state.transcription_text == "第一段预览"
+
+    recorder.manager.handle_stop()
+    recorder.settle()
+    recorder.manager.on_paste.assert_called_once_with("第一段结尾")
+    first = local.CHUNK_SECONDS - local.SPLIT_SEARCH_SECONDS + 0.05  # where a steady tone is cut
+    rest = local.CHUNK_SECONDS + 2 - first
+    assert [round(seconds, 2) for seconds, _ in recorder.recognizer.decoded] == [
+        round(first, 2), round(rest, 2), round(rest, 2),
+    ]
+
+
+def test_preview_running_at_stop_is_never_shown(recorder):
+    recorder.recognizer.texts = ["过时的预览", "最终全文"]
+    recorder.recognizer.gate = threading.Event()
+    recorder.manager.handle_start()
+    recorder.speak(tone(2))
+    recorder.glib.advance(local.PREVIEW_INTERVAL_MS)
+    assert recorder.recognizer.decoding.wait(5)
+
+    recorder.manager.handle_stop()
+    recorder.recognizer.gate.set()
+    recorder.settle()
+    recorder.manager.on_paste.assert_called_once_with("最终全文")
+    assert "过时的预览" not in recorder.shown
+
+
+def test_failed_preview_ends_recording(recorder):
+    recorder.recognizer.error = RuntimeError("decoder failed")
+    recorder.manager.handle_start()
+    recorder.speak(tone(2))
+    recorder.preview()
+
+    assert recorder.state.session_status.fault == SessionFault.RECOGNITION
+    assert recorder.state.recording_state == RecordingState.IDLE
+
+
+def test_cancel_stops_previews(recorder):
+    recorder.manager.handle_start()
+    recorder.speak(tone(2))
+    recorder.manager.handle_cancel()
+    for _ in range(4):
+        recorder.preview()
+
+    assert recorder.recognizer.decoded == []
 
 
 def test_app_records_locally_without_login_and_releases_model_on_switch(monkeypatch, tmp_path):
@@ -281,26 +391,19 @@ def test_app_records_locally_without_login_and_releases_model_on_switch(monkeypa
     assert app_module.LocalEngine.call_count == 1
 
 
-def test_short_audio_is_one_segment():
-    pcm = tone(local.MAX_SEGMENT_SECONDS)
-    assert local.split_segments(pcm) == [pcm]
-
-
-def test_long_audio_is_cut_inside_pauses_not_between_words():
-    # Quiet pauses at 16.0-16.7 s and 35.4-36.1 s. The digital silence at
-    # 19.0 s is quieter than either, but it is one frame between two words.
-    pause = tone(0.7, amplitude=100)
-    pcm = bytearray(tone(16) + pause + tone(18.7) + pause + tone(10))
-    between_words = round(19.0 * AUDIO_SAMPLE_RATE) * 2
-    pcm[between_words:between_words + local._FRAME_BYTES] = tone(0.1, amplitude=0)
+def test_chunks_are_cut_inside_pauses_not_between_words():
+    # A quiet 700 ms pause, and later one frame of digital silence that is
+    # quieter but lies between two words; both inside the search window.
+    pause_at = local.CHUNK_SECONDS - local.SPLIT_SEARCH_SECONDS + 0.5
+    between_words = local.CHUNK_SECONDS - 1.0
+    pcm = bytearray(
+        tone(pause_at) + tone(0.7, amplitude=100)
+        + tone(local.CHUNK_SECONDS + 2 - pause_at - 0.7)
+    )
+    start = round(between_words * AUDIO_SAMPLE_RATE) * 2
+    pcm[start:start + local._FRAME_BYTES] = tone(0.1, amplitude=0)
     pcm = bytes(pcm)
 
-    segments = local.split_segments(pcm)
+    cut = duration(pcm[:local._find_cut(pcm)])
 
-    assert b"".join(segments) == pcm
-    assert all(duration(s) <= local.MAX_SEGMENT_SECONDS for s in segments)
-    first_cut = duration(segments[0])
-    second_cut = first_cut + duration(segments[1])
-    assert 16.0 < first_cut < 16.7
-    assert 35.4 < second_cut < 36.1
-    assert len(segments) == 3
+    assert pause_at < cut < pause_at + 0.7
