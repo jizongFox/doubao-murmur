@@ -224,42 +224,57 @@ Steam 注入的按键和物理键盘都能识别，无需额外权限。
 
 ## 🔒 本地离线识别（可选）
 
-除了豆包在线识别，也可以在本机运行千问 [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR)
-0.6B（int8，由 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 在 CPU 上推理）。
-不需要登录豆包，语音不会离开本机。
+除了豆包在线识别，还可以选两种在本机运行的识别方式（都由
+[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 在 CPU 上推理），不需要登录豆包，
+语音不会离开本机：
+
+| | 本地识别：千问 Qwen3-ASR | 本地流式识别：Zipformer |
+|---|---|---|
+| 准确度 | 较高，会加标点 | 错字约为 Qwen 的两倍，另用标点模型补标点 |
+| 说话时刷新 | 约 1–1.5 秒 | 约 0.3–0.4 秒 |
+| 停止后出结果 | 通常 1–2 秒 | 几乎立即 |
+| 说话期间 CPU | 约 2.5 核 | 约 0.05 核 |
+| 内存 | 约 1.9 GB | 约 0.4 GB |
+| 模型下载 | 约 900 MB（`make local-model`） | 约 550 MB，留存约 270 MB（`make streaming-model`） |
+
+（参考：Intel Core Ultra 9 275HX。）
 
 1. 安装 sherpa-onnx：
    - Flatpak：已内置，无需操作
    - 源码运行：`.venv/bin/python -m pip install -e '.[local]'`
    - `.deb`：包内不含 sherpa-onnx（apt 中没有），可装到当前用户目录：
      `python3 -m pip install --user --break-system-packages 'sherpa-onnx>=2.0.3'`
-2. 下载模型（约 900 MB）：
+2. 下载要用的模型：
 
    ```bash
    cd linux
-   make local-model
-   # Flatpak 的数据目录不同：
+   make local-model       # 千问 Qwen3-ASR
+   make streaming-model   # 流式 Zipformer
+   # Flatpak 的数据目录不同，例如：
    make local-model MODELS_DIR=$HOME/.var/app/com.doubao.Murmur/data/doubao-murmur/models
    ```
 
-   不用 make 时，把
-   [识别模型压缩包](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2)
-   解压到 `~/.local/share/doubao-murmur/models/`（设置了 `XDG_DATA_HOME` 时为其下的
-   `doubao-murmur/models/`），并把
-   [语音检测模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx)
-   `silero_vad.onnx` 放到同一目录。
-3. 在控制面板的 **识别方式** 中选择 **本地识别**。
+   不用 make 时，把模型解压到 `~/.local/share/doubao-murmur/models/`（设置了
+   `XDG_DATA_HOME` 时为其下的 `doubao-murmur/models/`）：千问需要
+   [识别模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2)
+   和 [语音检测模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx)
+   `silero_vad.onnx`；流式需要
+   [流式识别模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20.tar.bz2)
+   和 [标点模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8.tar.bz2)。
+3. 在控制面板的 **识别方式** 中选择要用的本地识别。
 
-快捷键和粘贴与在线识别相同，区别如下：
+流式识别边听边写，说话停顿约 1.2 秒时给这句补上标点；英文按小写输出（单个字母除外），
+所以 PR 这类缩写会变成小写。
+
+千问识别的快捷键和粘贴与在线识别相同，区别如下：
 
 - 说话时悬浮条约每 1–1.5 秒刷新一次文字。每次刷新都重新识别还没定稿的最后几秒，所以比豆包慢，
   末尾的字可能被修正；录音每满约 6 秒在停顿处定稿一段。模型会给每段末尾加标点，
   长时间不停顿地连续说话时，分段处可能多出一个句号。
 - 停止录音后只需识别最后一段，通常 1–2 秒内出最终结果，期间状态栏显示“正在本地识别”。
 - 首次录音时模型在后台加载（约 2 秒），与说话同时进行。
-- 参考（Intel Core Ultra 9 275HX，2 线程）：说话期间约占 2.5 个 CPU 核心；最近 1.5 秒没有人声时
-  暂停刷新。Steam Deck 等较慢的 CPU 刷新会明显更慢。
-- 模型加载后约占 1.2 GB 内存，识别后约 1.9 GB 并保持；切回豆包或退出应用时释放。
+- 最近 1.5 秒没有人声时暂停刷新。Steam Deck 等较慢的 CPU 刷新会明显更慢。
+- 模型加载后约占 1.2 GB 内存，识别后约 1.9 GB 并保持；切换到别的识别方式或退出应用时释放。
 - 只有背景声、没有说话的录音不会被识别（模型对纯噪声会编出整句话）：每段识别前先用
   Silero VAD 检测人声，没听到就跳过；整段录音都没有人声时提示“未收到识别文字”。
   不到 1 秒的极短语音偶尔也会被当成没说话，重说一次即可。
@@ -366,10 +381,14 @@ Bluefin 等定制版默认带这个扩展。没有托盘时，再执行一次
   完成后按原规则粘贴；失败时保留已有文字到剪贴板；取消时丢弃旧回调。
 - `doubao_recognition.py` 管理豆包凭证、连接与收尾期限，复用
   `asr_client.py` 的 WebSocket 和音频缓冲。停录前尚未连上时，保留已收音频。
-- `local_recognition.py` 是本地实现：`LocalEngine` 持有模型和唯一的推理线程，
-  加载是该线程上的第一个任务，之后的识别自然排在其后。`LocalRecognitionSession`
-  录音时按链式定时器请求预览：未定稿音频超过 6 秒就在停顿处定稿一段，其余部分重新识别后
-  通过 `result()` 显示；停录后只识别剩余部分。VAD 没听到人声的段落跳过。
+- `local_recognition.py` 是本地模型的公共部分。`ModelEngine` 持有模型和唯一的推理线程，
+  加载是该线程上的第一个任务，之后的识别自然排在其后；`LocalRecognitionSession`
+  录音时按链式定时器（上一次完成后再等引擎的 `PREVIEW_INTERVAL_MS`）请求预览、通过
+  `result()` 显示，停录后请求最终文字；`LocalModel` 首次使用时创建引擎，`release` 时关闭。
+  新增本地模型只需继承 `ModelEngine`，实现加载、预览和收尾三个方法。
+- `qwen_recognition.py`：未定稿音频超过 6 秒就在停顿处定稿一段，其余部分在每次预览时重新识别；
+  VAD 没听到人声的段落跳过。`streaming_recognition.py`：流式模型边收音频边解码，
+  停顿结束一句时补标点。
 - 所有后端只列在 `DoubaoMurmurApp.backends` 这一个元组里。每项是一个 `RecognitionBackend`：
   `id`（存进 `settings.json` 的 `recognition_backend`）、控制面板显示的名字、创建会话的函数，
   以及切换到别的后端或退出时释放模型、线程或连接的 `release`。控制面板的 **识别方式**
@@ -388,7 +407,9 @@ linux/
 │   ├── config.py            # 配置常量
 │   ├── asr_client.py        # WebSocket ASR 客户端
 │   ├── doubao_recognition.py # 豆包识别会话及策略
-│   ├── local_recognition.py # 本地 Qwen3-ASR 识别（sherpa-onnx）
+│   ├── local_recognition.py # 本地模型的公共引擎和会话
+│   ├── qwen_recognition.py  # 本地千问 Qwen3-ASR 识别
+│   ├── streaming_recognition.py # 本地流式 Zipformer 识别
 │   ├── recognition.py       # 识别会话接口
 │   ├── audio_capture.py     # 麦克风音频采集
 │   ├── transcription.py     # 录音状态机

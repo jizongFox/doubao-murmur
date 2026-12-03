@@ -395,6 +395,7 @@ def test_app_records_locally_without_login_and_releases_model_on_switch(app_with
     manager = app.transcription_manager
     tray = app_module.TrayIcon.call_args.kwargs
     assert ("local", "本地识别：千问 Qwen3-ASR（更准，离线）") in tray["recognition_backends"]
+    assert ("streaming", "本地流式识别：Zipformer（更快，离线）") in tray["recognition_backends"]
     assert tray["recognition_backend"] == "local"
     app_module.TrayIcon.return_value.start.assert_called_once_with(show_window=False)
 

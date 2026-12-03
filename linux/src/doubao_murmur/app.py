@@ -34,6 +34,7 @@ from doubao_murmur.recognition import (
     RecognitionCallbacks,
     RecognitionSession,
 )
+from doubao_murmur.streaming_recognition import StreamingEngine
 from doubao_murmur.transcription import TranscriptionManager
 from doubao_murmur.ui.login_window import LoginWindow
 from doubao_murmur.ui.overlay import Overlay
@@ -59,7 +60,7 @@ class DoubaoMurmurApp(Gtk.Application):
         self.transcription_manager: TranscriptionManager | None = None
         self.keyboard: KeyboardWindow | None = None
         self.text_delivery: TextDelivery | None = None
-        qwen = LocalModel(QwenEngine)
+        qwen, streaming = LocalModel(QwenEngine), LocalModel(StreamingEngine)
         # The only list of recognition backends; the first is the fallback.
         self.backends = (
             RecognitionBackend(
@@ -69,6 +70,10 @@ class DoubaoMurmurApp(Gtk.Application):
             RecognitionBackend(
                 "local", "本地识别：千问 Qwen3-ASR（更准，离线）",
                 qwen.create_session, qwen.release,
+            ),
+            RecognitionBackend(
+                "streaming", "本地流式识别：Zipformer（更快，离线）",
+                streaming.create_session, streaming.release,
             ),
         )
         self._setup_done = False
