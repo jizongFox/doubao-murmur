@@ -25,9 +25,10 @@ from doubao_murmur.hotkey.evdev_listener import EvdevListener
 from doubao_murmur.hotkey.manager import HotkeyManager
 from doubao_murmur.hotkey.x11_listener import X11KeyListener
 from doubao_murmur.keyboard.keyboard_window import KeyboardWindow
-from doubao_murmur.local_recognition import QwenModel
+from doubao_murmur.local_recognition import LocalModel
 from doubao_murmur.params_store import ParamsStore
 from doubao_murmur.paste.delivery import DeliveryOutcome, TextDelivery
+from doubao_murmur.qwen_recognition import QwenEngine
 from doubao_murmur.recognition import (
     RecognitionBackend,
     RecognitionCallbacks,
@@ -58,7 +59,7 @@ class DoubaoMurmurApp(Gtk.Application):
         self.transcription_manager: TranscriptionManager | None = None
         self.keyboard: KeyboardWindow | None = None
         self.text_delivery: TextDelivery | None = None
-        qwen = QwenModel()
+        qwen = LocalModel(QwenEngine)
         # The only list of recognition backends; the first is the fallback.
         self.backends = (
             RecognitionBackend(
@@ -66,7 +67,7 @@ class DoubaoMurmurApp(Gtk.Application):
                 self._create_doubao_session, lambda: None,
             ),
             RecognitionBackend(
-                "local", "本地识别（Qwen3-ASR，离线，无需登录）",
+                "local", "本地识别：千问 Qwen3-ASR（更准，离线）",
                 qwen.create_session, qwen.release,
             ),
         )

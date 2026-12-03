@@ -9,7 +9,7 @@ import pytest
 
 pytest.importorskip("gi")
 
-from doubao_murmur import app as app_module, local_recognition as local, transcription
+from doubao_murmur import app as app_module, local_recognition as local, qwen_recognition as qwen, transcription
 from doubao_murmur.app_state import AppState, LoginStatus, RecordingState
 from doubao_murmur.config import (
     AUDIO_SAMPLE_RATE,
@@ -91,7 +91,7 @@ class FakeVad:
         self.heard = False
 
     def accept_waveform(self, samples):
-        assert len(samples) == local._VAD_WINDOW
+        assert len(samples) == qwen._VAD_WINDOW
         self.heard = self.heard or max(abs(s) for s in samples) > 0.1
 
     def is_speech_detected(self):
@@ -121,8 +121,8 @@ def recorder(monkeypatch):
             raise load_failures.pop(0)
         return recognizer, FakeVad()
 
-    monkeypatch.setattr(local, "_create_models", create_models)
-    engine = local.LocalEngine()
+    monkeypatch.setattr(qwen, "_create_models", create_models)
+    engine = qwen.QwenEngine()
     state = AppState()
     state.login_status = LoginStatus.NOT_LOGGED_IN
     manager = transcription.TranscriptionManager(
@@ -141,7 +141,7 @@ def recorder(monkeypatch):
         glib.advance(0)
 
     def preview():
-        glib.advance(local.PREVIEW_INTERVAL_MS)
+        glib.advance(qwen.QwenEngine.PREVIEW_INTERVAL_MS)
         settle()
 
     shown = []
@@ -239,7 +239,7 @@ def test_cancel_skips_remaining_chunks_and_frees_engine_for_next_recording(recor
     recorder.recognizer.texts = ["被取消的第一段", "下一次录音"]
     recorder.recognizer.gate = threading.Event()
     recorder.manager.handle_start()
-    recorder.speak(tone(4 * local.CHUNK_SECONDS))  # several chunks
+    recorder.speak(tone(4 * qwen.CHUNK_SECONDS))  # several chunks
     recorder.manager.handle_stop()
     assert recorder.recognizer.decoding.wait(5)
 
@@ -265,8 +265,8 @@ def test_recording_without_speech_is_not_recognized(recorder):
 
 def test_long_recording_skips_chunks_without_speech(recorder):
     recorder.recognizer.texts = ["只有开头在说话"]
-    speech = local.CHUNK_SECONDS - local.SPLIT_SEARCH_SECONDS + 1  # the first cut follows it
-    record(recorder, tone(speech) + tone(2 * local.CHUNK_SECONDS, amplitude=1000))
+    speech = qwen.CHUNK_SECONDS - qwen.SPLIT_SEARCH_SECONDS + 1  # the first cut follows it
+    record(recorder, tone(speech) + tone(2 * qwen.CHUNK_SECONDS, amplitude=1000))
 
     assert len(recorder.recognizer.decoded) == 1
     recorder.manager.on_paste.assert_called_once_with("只有开头在说话")
@@ -279,7 +279,7 @@ def test_long_recording_skips_chunks_without_speech(recorder):
 ])
 def test_long_recording_joins_chunk_transcripts(recorder, texts, expected):
     recorder.recognizer.texts = list(texts)
-    record(recorder, tone(local.CHUNK_SECONDS + 2))
+    record(recorder, tone(qwen.CHUNK_SECONDS + 2))
 
     recorder.manager.on_paste.assert_called_once_with(expected)
 
@@ -317,15 +317,15 @@ def test_previews_wait_while_no_speech_is_heard(recorder):
 def test_long_recording_finalizes_chunks_while_recording(recorder):
     recorder.recognizer.texts = ["第一段", "预览", "结尾"]
     recorder.manager.handle_start()
-    recorder.speak(tone(local.CHUNK_SECONDS + 2))
+    recorder.speak(tone(qwen.CHUNK_SECONDS + 2))
     recorder.preview()
     assert recorder.state.transcription_text == "第一段预览"
 
     recorder.manager.handle_stop()
     recorder.settle()
     recorder.manager.on_paste.assert_called_once_with("第一段结尾")
-    first = local.CHUNK_SECONDS - local.SPLIT_SEARCH_SECONDS + 0.05  # where a steady tone is cut
-    rest = local.CHUNK_SECONDS + 2 - first
+    first = qwen.CHUNK_SECONDS - qwen.SPLIT_SEARCH_SECONDS + 0.05  # where a steady tone is cut
+    rest = qwen.CHUNK_SECONDS + 2 - first
     assert [round(seconds, 2) for seconds, _ in recorder.recognizer.decoded] == [
         round(first, 2), round(rest, 2), round(rest, 2),
     ]
@@ -336,7 +336,7 @@ def test_preview_running_at_stop_is_never_shown(recorder):
     recorder.recognizer.gate = threading.Event()
     recorder.manager.handle_start()
     recorder.speak(tone(2))
-    recorder.glib.advance(local.PREVIEW_INTERVAL_MS)
+    recorder.glib.advance(qwen.QwenEngine.PREVIEW_INTERVAL_MS)
     assert recorder.recognizer.decoding.wait(5)
 
     recorder.manager.handle_stop()
@@ -375,7 +375,9 @@ def app_with(monkeypatch, tmp_path):
     monkeypatch.setattr(app_module.X11KeyListener, "is_available", lambda: False)
     monkeypatch.setattr(app_module.EvdevListener, "is_available", lambda: False)
     monkeypatch.setattr(transcription, "AudioCapture", Mock())
-    monkeypatch.setattr(local, "LocalEngine", Mock())
+    engine_type = Mock()
+    engine_type.return_value.PREVIEW_INTERVAL_MS = 250
+    monkeypatch.setattr(app_module, "QwenEngine", engine_type)
 
     def build(settings):
         save_settings(settings)
@@ -389,10 +391,10 @@ def app_with(monkeypatch, tmp_path):
 
 def test_app_records_locally_without_login_and_releases_model_on_switch(app_with):
     app = app_with(Settings(RECORDING_MODE_HOLD, "local"))
-    engine = local.LocalEngine.return_value
+    engine = app_module.QwenEngine.return_value
     manager = app.transcription_manager
     tray = app_module.TrayIcon.call_args.kwargs
-    assert ("local", "本地识别（Qwen3-ASR，离线，无需登录）") in tray["recognition_backends"]
+    assert ("local", "本地识别：千问 Qwen3-ASR（更准，离线）") in tray["recognition_backends"]
     assert tray["recognition_backend"] == "local"
     app_module.TrayIcon.return_value.start.assert_called_once_with(show_window=False)
 
@@ -409,7 +411,7 @@ def test_app_records_locally_without_login_and_releases_model_on_switch(app_with
     manager.handle_start()
     app._show_login.assert_called_once_with()
     assert app.app_state.recording_state == RecordingState.IDLE
-    assert local.LocalEngine.call_count == 1
+    assert app_module.QwenEngine.call_count == 1
 
 
 def test_unknown_saved_backend_falls_back_to_doubao_login(app_with):
@@ -424,16 +426,16 @@ def test_unknown_saved_backend_falls_back_to_doubao_login(app_with):
 def test_chunks_are_cut_inside_pauses_not_between_words():
     # A quiet 700 ms pause, and later one frame of digital silence that is
     # quieter but lies between two words; both inside the search window.
-    pause_at = local.CHUNK_SECONDS - local.SPLIT_SEARCH_SECONDS + 0.5
-    between_words = local.CHUNK_SECONDS - 1.0
+    pause_at = qwen.CHUNK_SECONDS - qwen.SPLIT_SEARCH_SECONDS + 0.5
+    between_words = qwen.CHUNK_SECONDS - 1.0
     pcm = bytearray(
         tone(pause_at) + tone(0.7, amplitude=100)
-        + tone(local.CHUNK_SECONDS + 2 - pause_at - 0.7)
+        + tone(qwen.CHUNK_SECONDS + 2 - pause_at - 0.7)
     )
     start = round(between_words * AUDIO_SAMPLE_RATE) * 2
-    pcm[start:start + local._FRAME_BYTES] = tone(0.1, amplitude=0)
+    pcm[start:start + qwen._FRAME_BYTES] = tone(0.1, amplitude=0)
     pcm = bytes(pcm)
 
-    cut = duration(pcm[:local._find_cut(pcm)])
+    cut = duration(pcm[:qwen._find_cut(pcm)])
 
     assert pause_at < cut < pause_at + 0.7
