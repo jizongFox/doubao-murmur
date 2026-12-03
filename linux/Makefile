@@ -1,4 +1,4 @@
-.PHONY: install run test clean deb flatpak-build flatpak-install local-model streaming-model
+.PHONY: install run test clean deb flatpak-build flatpak-install local-model streaming-model gpu-env gpu-server
 
 # Install Python dependencies
 install:
@@ -50,6 +50,21 @@ streaming-model:
 	cd "$(MODELS_DIR)/$(STREAMING_MODEL)" && rm -rf test_wavs \
 		encoder-epoch-99-avg-1.onnx joiner-epoch-99-avg-1.onnx decoder-epoch-99-avg-1.int8.onnx
 	curl -fL $(PUNCTUATION_URL)/$(PUNCTUATION_MODEL).tar.bz2 | tar xj -C "$(MODELS_DIR)"
+
+# GPU recognition (NVIDIA): Python 3.12 with qwen-asr[vllm] (~11 GB, needs uv)
+# and Qwen3-ASR 1.7B (~4.4 GB, in the Hugging Face cache). The .deb's user
+# service (systemctl --user start doubao-murmur-gpu) runs the server from here.
+GPU_ENV ?= $(HOME)/.local/share/doubao-murmur/gpu-env
+GPU_MODEL = Qwen/Qwen3-ASR-1.7B
+
+gpu-env:
+	uv venv --python 3.12 "$(GPU_ENV)"
+	uv pip install --python "$(GPU_ENV)/bin/python" 'qwen-asr[vllm]==0.0.6'
+	"$(GPU_ENV)/bin/hf" download $(GPU_MODEL)
+
+# Run the GPU server from this checkout instead of the installed package
+gpu-server:
+	PYTHONPATH=src "$(GPU_ENV)/bin/python" -m doubao_murmur.gpu_server
 
 # Clean build artifacts
 clean:

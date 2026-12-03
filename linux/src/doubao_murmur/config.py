@@ -6,6 +6,7 @@ Mirrors the fixed parameters from the macOS DoubaoASRClient.swift.
 import json
 import logging
 import os
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -72,6 +73,12 @@ class Settings:
 
     recording_mode: str = RECORDING_MODE_TOGGLE
     recognition_backend: str = RECOGNITION_BACKEND_DOUBAO
+
+
+def gpu_server_socket() -> Path:
+    """The Unix socket on which gpu_server.py serves recognition."""
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    return Path(runtime_dir) / f"{CONFIG_DIR_NAME}-gpu.sock"
 
 
 def get_config_dir() -> Path:

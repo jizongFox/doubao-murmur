@@ -16,7 +16,8 @@ import time
 from dataclasses import dataclass
 
 from doubao_murmur.config import AUDIO_SAMPLE_RATE
-from doubao_murmur.local_recognition import ModelEngine, floats, join_text, models_dir
+from doubao_murmur.local_recognition import ModelEngine, floats, models_dir
+from doubao_murmur.text import join_text
 
 logger = logging.getLogger(__name__)
 

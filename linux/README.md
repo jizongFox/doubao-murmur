@@ -281,6 +281,57 @@ Steam 注入的按键和物理键盘都能识别，无需额外权限。
 - 缺少 sherpa-onnx 或模型文件时，录音会立即结束并提示“本地识别不可用”；
   日志中 `Local ASR unavailable` 一行给出模型路径和原因。
 
+## 🖥️ GPU 流式识别（NVIDIA 显卡，可选）
+
+有 NVIDIA 显卡时，可以用更大的千问 Qwen3-ASR 1.7B 在显卡上做官方流式识别（vLLM），
+同样离线、无需登录。vLLM 需要 Python 3.12、PyTorch 和 CUDA，装不进应用本身，所以模型跑在
+一个单独的后台服务里，应用通过本机 Unix socket 把音频发给它。
+
+参考（RTX 5080 Laptop，测试音频实时送入）：
+
+| | GPU 流式：Qwen3-ASR 1.7B | 本地识别：Qwen3-ASR 0.6B（CPU） |
+|---|---|---|
+| 说话时刷新 | 约每 0.5 秒 | 约 1–1.5 秒 |
+| 停止后出结果 | 0.3–0.9 秒 | 通常 1–2 秒 |
+| 与参考文本不同的字（英文按词）比例，5 段测试音频平均¹ | 约 4% | 约 26% |
+| CPU | 说话时约 0.2 核，空闲约 1% | 说话时约 2.5 核 |
+| 内存 | 显存约 5–7 GB，内存约 5 GB | 内存约 1.9 GB |
+
+¹ 测试音频来自 sherpa-onnx 模型包，参考文本来自千问官方博客，可能就是 1.7B 的识别结果，
+所以这个比较对 1.7B 有利。
+
+1. 准备服务环境（Python 3.12 + `qwen-asr[vllm]`，约 11 GB；模型约 4.4 GB，需要
+   [uv](https://docs.astral.sh/uv/)）：
+
+   ```bash
+   cd linux
+   make gpu-env    # 创建 ~/.local/share/doubao-murmur/gpu-env 并下载模型
+   ```
+
+   已经有装好 `qwen-asr[vllm]==0.0.6` 的 Python 3.12 环境时，也可以把它链接过去：
+   `ln -s /path/to/env ~/.local/share/doubao-murmur/gpu-env`。
+2. 启动服务（`.deb` 已安装用户服务；首次启动加载约 30 秒，之后常驻显存）：
+
+   ```bash
+   systemctl --user start doubao-murmur-gpu        # 只启动这一次
+   systemctl --user enable --now doubao-murmur-gpu # 以后登录时自动启动
+   systemctl --user stop doubao-murmur-gpu         # 停止并释放显存
+   journalctl --user -u doubao-murmur-gpu -f       # 查看日志
+   ```
+
+   源码运行时用 `make gpu-server` 在前台启动。
+3. 在控制面板的 **识别方式** 中选择 **GPU 流式识别**。
+
+- 说话时用千问官方的流式解码显示文字：每 0.5 秒把这一段的音频重新识别一次，接着已写出的文字
+  往下写，末尾几个字可能被修正。
+- 流式文字在噪声中不如整段识别准（一段带噪测试音频中 43% 的字与参考不同，整段识别则没有差异），
+  所以每段的最终文字来自整段识别：停止录音时识别最后一段，期间状态栏显示“正在本地识别”；
+  一段超过 30 秒时在最后 5 秒内最安静的地方切开并定稿。录音不到 30 秒时最终文字就是整段识别的结果。
+- 纯噪声和静音的测试录音都没有识别出文字，所以不需要语音检测。
+- 服务只用已下载的模型，启动和识别都不联网（模型没下载时启动失败，先运行 `make gpu-env`）。
+- 服务没运行或仍在加载时，录音会立即结束并提示“GPU 识别服务未运行或仍在加载”。
+- Flatpak 版连不到沙箱外的服务，暂不支持。
+
 ## ⚠️ Wayland / GNOME 用户须知
 
 本项目最初是为 SteamOS 的 KDE Plasma（X11）写的，**在 Wayland 会话下功能受限**。
@@ -389,6 +440,11 @@ Bluefin 等定制版默认带这个扩展。没有托盘时，再执行一次
 - `qwen_recognition.py`：未定稿音频超过 6 秒就在停顿处定稿一段，其余部分在每次预览时重新识别；
   VAD 没听到人声的段落跳过。`streaming_recognition.py`：流式模型边收音频边解码，
   停顿结束一句时补标点。
+- `gpu_recognition.py` 也是一个 `ModelEngine`，但模型在另一个进程：每次预览把新录到的音频
+  发给 `gpu_server.py` 并读回已到的文字，收尾时关闭发送方向并等待最终文字。协议写在
+  `gpu_server.py` 开头：一次录音一个 Unix socket 连接，应用发 PCM16，服务回 JSON 行。
+  服务在自己的 Python 3.12 环境里运行，只导入不依赖 GTK 的应用模块（`config.py`、`text.py`）。
+  预览和收尾抛出 `EngineFault` 时，会话以其中的故障结束（如“GPU 识别服务未运行”）。
 - 所有后端只列在 `DoubaoMurmurApp.backends` 这一个元组里。每项是一个 `RecognitionBackend`：
   `id`（存进 `settings.json` 的 `recognition_backend`）、控制面板显示的名字、创建会话的函数，
   以及切换到别的后端或退出时释放模型、线程或连接的 `release`。控制面板的 **识别方式**
@@ -410,6 +466,9 @@ linux/
 │   ├── local_recognition.py # 本地模型的公共引擎和会话
 │   ├── qwen_recognition.py  # 本地千问 Qwen3-ASR 识别
 │   ├── streaming_recognition.py # 本地流式 Zipformer 识别
+│   ├── gpu_recognition.py   # GPU 流式识别（连接 gpu_server.py）
+│   ├── gpu_server.py        # GPU 识别服务（单独的 Python 3.12 + vLLM 环境中运行）
+│   ├── text.py              # 拼接识别文字（服务端也用）
 │   ├── recognition.py       # 识别会话接口
 │   ├── audio_capture.py     # 麦克风音频采集
 │   ├── transcription.py     # 录音状态机

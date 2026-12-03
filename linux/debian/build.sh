@@ -22,6 +22,7 @@ install -d \
     "$PACKAGE_ROOT/DEBIAN" \
     "$PACKAGE_ROOT/usr/bin" \
     "$PACKAGE_ROOT/usr/lib/doubao-murmur" \
+    "$PACKAGE_ROOT/usr/lib/systemd/user" \
     "$PACKAGE_ROOT/usr/share/applications" \
     "$PACKAGE_ROOT/usr/share/doc/doubao-murmur" \
     "$PACKAGE_ROOT/usr/share/icons/hicolor/scalable/apps" \
@@ -32,6 +33,8 @@ find "$PACKAGE_ROOT/usr/lib/doubao-murmur" \
     \( -name __pycache__ -o -name '*.pyc' \) -exec rm -rf {} +
 
 install -m 0755 "$DEBIAN_DIR/doubao-murmur" "$PACKAGE_ROOT/usr/bin/doubao-murmur"
+install -m 0644 "$DEBIAN_DIR/doubao-murmur-gpu.service" \
+    "$PACKAGE_ROOT/usr/lib/systemd/user/doubao-murmur-gpu.service"
 install -m 0644 "$LINUX_DIR/flatpak/com.doubao.Murmur.desktop" \
     "$PACKAGE_ROOT/usr/share/applications/com.doubao.Murmur.desktop"
 install -m 0644 "$LINUX_DIR/flatpak/com.doubao.Murmur.svg" \

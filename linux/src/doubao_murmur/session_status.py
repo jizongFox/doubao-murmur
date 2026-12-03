@@ -31,6 +31,7 @@ class SessionFault(Enum):
     AUTH = "auth"
     RECOGNITION = "recognition"
     LOCAL_UNAVAILABLE = "local_unavailable"
+    GPU_UNAVAILABLE = "gpu_unavailable"
     NO_TEXT = "no_text"
 
 

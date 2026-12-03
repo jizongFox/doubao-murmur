@@ -1,0 +1,13 @@
+[Unit]
+Description=Doubao Murmur GPU speech recognition (Qwen3-ASR)
+Documentation=https://github.com/jizongFox/doubao-murmur/tree/master/linux
+
+[Service]
+# The environment created by "make gpu-env": Python 3.12 with qwen-asr[vllm].
+ExecStart=%h/.local/share/doubao-murmur/gpu-env/bin/python -m doubao_murmur.gpu_server
+Environment=PYTHONPATH=/usr/lib/doubao-murmur
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
