@@ -46,6 +46,10 @@ DEFAULT_MODEL = "Qwen/Qwen3-ASR-1.7B"
 # (~13 tokens per second) and its text. Sizing it directly keeps vLLM from
 # reserving a share of the whole GPU.
 KV_CACHE_BYTES = 512 << 20
+# With the KV cache sized, this fraction is only vLLM's check of free GPU
+# memory at startup. Its default, 0.9, refused to start on a 16 GB GPU on
+# which another program held 4 GB, although the server uses 5-7 GB.
+FREE_GPU_MEMORY_NEEDED = 0.3
 MAX_MODEL_LEN = 2048
 MAX_BATCHED_TOKENS = 1024  # also the encoder budget: ~75 s of audio per request
 
@@ -92,6 +96,7 @@ class Recognizer:
         self._streaming = Qwen3ASRModel.LLM(
             model=model,
             kv_cache_memory_bytes=KV_CACHE_BYTES,
+            gpu_memory_utilization=FREE_GPU_MEMORY_NEEDED,
             max_new_tokens=STREAM_NEW_TOKENS,
             max_model_len=MAX_MODEL_LEN,
             max_num_batched_tokens=MAX_BATCHED_TOKENS,
@@ -223,12 +228,15 @@ async def _serve(server: Server, path: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", default=DEFAULT_MODEL,
-                        help="Hugging Face id or local directory (default: %(default)s)")
+                        help="downloaded Hugging Face id or local directory (default: %(default)s)")
     parser.add_argument("--socket", type=Path, default=gpu_server_socket(),
                         help="Unix socket to listen on (default: %(default)s)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
+    # Use the downloaded model without asking the Hub: when it cannot be
+    # reached, vLLM otherwise fails to start although the model is cached.
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
     started = time.monotonic()
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model")
     recognizer = executor.submit(_load, args.model).result()
