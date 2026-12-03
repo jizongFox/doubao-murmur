@@ -9,9 +9,18 @@ import pytest
 
 pytest.importorskip("gi")
 
-from doubao_murmur import local_recognition as local, transcription
+from doubao_murmur import app as app_module, local_recognition as local, transcription
 from doubao_murmur.app_state import AppState, LoginStatus, RecordingState
-from doubao_murmur.config import AUDIO_SAMPLE_RATE, SESSION_NOTICE_DURATION
+from doubao_murmur.config import (
+    AUDIO_SAMPLE_RATE,
+    RECOGNITION_BACKEND_DOUBAO,
+    RECOGNITION_BACKEND_LOCAL,
+    RECORDING_MODE_HOLD,
+    SESSION_NOTICE_DURATION,
+    Settings,
+    load_settings,
+    save_settings,
+)
 from doubao_murmur.session_status import ConnectionPhase, SessionFault
 from tests.test_transcription import FakeGLib
 
@@ -198,6 +207,39 @@ def test_long_recording_joins_segment_transcripts(recorder, texts, expected):
     record(recorder, tone(30))
 
     recorder.manager.on_paste.assert_called_once_with(expected)
+
+
+def test_app_records_locally_without_login_and_releases_model_on_switch(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    save_settings(Settings(RECORDING_MODE_HOLD, RECOGNITION_BACKEND_LOCAL))
+    for name in ("Overlay", "KeyboardWindow", "TrayIcon", "HotkeyManager", "TextDelivery"):
+        monkeypatch.setattr(app_module, name, Mock())
+    monkeypatch.setattr(app_module.X11KeyListener, "is_available", lambda: False)
+    monkeypatch.setattr(app_module.EvdevListener, "is_available", lambda: False)
+    monkeypatch.setattr(transcription, "AudioCapture", Mock())
+    engine = Mock()
+    monkeypatch.setattr(app_module, "LocalEngine", Mock(return_value=engine))
+    app = app_module.DoubaoMurmurApp()
+    app._show_login = Mock()
+    app._setup_components()
+    manager = app.transcription_manager
+    tray = app_module.TrayIcon.call_args.kwargs
+    assert tray["recognition_backend"] == RECOGNITION_BACKEND_LOCAL
+
+    manager.handle_start()
+    assert app.app_state.login_status == LoginStatus.NOT_LOGGED_IN
+    assert app.app_state.recording_state == RecordingState.RECORDING
+    engine.load.assert_called_once_with()
+    app._show_login.assert_not_called()
+    manager.handle_cancel()
+
+    tray["on_recognition_backend_changed"](RECOGNITION_BACKEND_DOUBAO)
+    engine.close.assert_called_once_with()
+    assert load_settings() == Settings(RECORDING_MODE_HOLD, RECOGNITION_BACKEND_DOUBAO)
+    manager.handle_start()
+    app._show_login.assert_called_once_with()
+    assert app.app_state.recording_state == RecordingState.IDLE
+    assert app_module.LocalEngine.call_count == 1
 
 
 def test_short_audio_is_one_segment():

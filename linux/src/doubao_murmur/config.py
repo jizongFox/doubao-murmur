@@ -63,12 +63,17 @@ RECORDING_MODE_TOGGLE = "toggle"
 RECORDING_MODE_HOLD = "hold"
 RECORDING_MODES = {RECORDING_MODE_TOGGLE, RECORDING_MODE_HOLD}
 
+RECOGNITION_BACKEND_DOUBAO = "doubao"
+RECOGNITION_BACKEND_LOCAL = "local"
+RECOGNITION_BACKENDS = {RECOGNITION_BACKEND_DOUBAO, RECOGNITION_BACKEND_LOCAL}
+
 
 @dataclass(frozen=True)
 class Settings:
     """User choices stored in settings.json."""
 
     recording_mode: str = RECORDING_MODE_TOGGLE
+    recognition_backend: str = RECOGNITION_BACKEND_DOUBAO
 
 
 def get_config_dir() -> Path:
@@ -109,11 +114,15 @@ def load_settings() -> Settings:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         mode = data.get("recording_mode")
+        backend = data.get("recognition_backend")
     except (OSError, ValueError, AttributeError) as e:
         logger.warning("Could not load settings: %s", e)
         return Settings()
     return Settings(
         recording_mode=mode if mode in RECORDING_MODES else RECORDING_MODE_TOGGLE,
+        recognition_backend=(
+            backend if backend in RECOGNITION_BACKENDS else RECOGNITION_BACKEND_DOUBAO
+        ),
     )
 
 
@@ -121,6 +130,8 @@ def save_settings(settings: Settings) -> None:
     """Persist every setting together so no writer drops another's value."""
     if settings.recording_mode not in RECORDING_MODES:
         raise ValueError(f"Unknown recording mode: {settings.recording_mode}")
+    if settings.recognition_backend not in RECOGNITION_BACKENDS:
+        raise ValueError(f"Unknown recognition backend: {settings.recognition_backend}")
     data = json.dumps(asdict(settings), indent=2)
     get_settings_path().write_text(data, encoding="utf-8")
 
