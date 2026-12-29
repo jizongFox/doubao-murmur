@@ -59,6 +59,7 @@ def test_reset_position_removes_saved_file(tmp_path, monkeypatch):
     (ConnectionPhase.CONNECTING, "正在连接识别服务 · 已等待 3 秒"),
     (ConnectionPhase.CONNECTED, "已连接 · 等待首个服务响应 3 秒"),
     (ConnectionPhase.RECOGNIZING, "正在本地识别 · 已等待 3 秒"),
+    (ConnectionPhase.REFINING, "正在整理文字 · 已等待 3 秒"),
 ])
 def test_diagnostics_show_actual_stage_and_elapsed_time(phase, expected):
     assert diagnostic_text(SessionStatus(phase=phase, phase_since=10), 13.9) == expected

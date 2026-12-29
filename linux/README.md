@@ -272,7 +272,7 @@ Steam 注入的按键和物理键盘都能识别，无需额外权限。
 - 说话时悬浮条约每 1–1.5 秒刷新一次文字。每次刷新都重新识别还没定稿的最后几秒，所以比豆包慢，
   末尾的字可能被修正；录音每满约 6 秒在停顿处定稿一段。模型会给每段末尾加句号，
   所以分段处的句号由标点模型复查：不是句末就改成逗号（只改两个汉字之间的句号）。
-- 最终文字会去掉“嗯”“呃”；整段只说了“嗯”时保留。
+- 会去掉“嗯”“呃”；整段只说了“嗯”时保留。
 - 停止录音后只需识别最后一段，通常 1–2 秒内出最终结果，期间状态栏显示“正在本地识别”。
 - 首次录音时模型在后台加载（约 2 秒），与说话同时进行。
 - 最近 1.5 秒没有人声时暂停刷新。Steam Deck 等较慢的 CPU 刷新会明显更慢。
@@ -282,6 +282,25 @@ Steam 注入的按键和物理键盘都能识别，无需额外权限。
   不到 1 秒的极短语音偶尔也会被当成没说话，重说一次即可。
 - 缺少 sherpa-onnx 或模型文件时，录音会立即结束并提示“本地识别不可用”；
   日志中 `Local ASR unavailable` 一行给出模型路径和原因。
+
+## 🧹 粘贴前整理文字（可选）
+
+识别结束后，可以再用一个本机小模型去掉口水话、口吃和重复，然后才粘贴，例如“这些，这些啊啊啊这些词”
+变成“这些词”。它对所有识别方式都有效，在 CPU 上运行，文字不离开本机。模型是 S1-mini by Superwhisper 的
+[中文版](https://huggingface.co/WIlfLin/S1-mini-Chinese)（基于千问 Qwen3-0.6B）。
+
+1. 安装 llama.cpp：`sudo apt install llama.cpp-tools`（用 apt 安装 `.deb` 时通常会一并装上）。
+2. 下载并转换模型（需要 [uv](https://docs.astral.sh/uv/)，下载约 1.5 GB，留存约 0.8 GB）：
+   `cd linux && make refine-model`
+3. 在控制面板勾选 **粘贴前去掉口水话和重复**。
+
+- 停止录音后多等约 1 秒，约 200 字时 3 秒（Core Ultra 9 275HX），期间状态栏显示“正在整理文字”，
+  按 `ESC` 仍可取消。模型每次用完就退出，不常驻内存。
+- 只整理要粘贴的最终文字，说话时悬浮条显示的仍是识别原文。
+- 小模型可能改坏内容，所以整理结果要通过检查：数字和否定词必须一致，除口水话和重复外，
+  任何一处改动都不能超过 3 个字。没通过、超过 6 秒或原文超过 300 字时，粘贴识别原文。
+  因此改口（“三点，不对，四点”）通常会原样保留。
+- Flatpak 版暂不支持。
 
 ## 🖥️ GPU 流式识别（NVIDIA 显卡，可选）
 
@@ -447,6 +466,8 @@ Bluefin 等定制版默认带这个扩展。没有托盘时，再执行一次
   `gpu_server.py` 开头：一次录音一个 Unix socket 连接，应用发 PCM16，服务回 JSON 行。
   服务在自己的 Python 3.12 环境里运行，只导入不依赖 GTK 的应用模块（`config.py`、`text.py`）。
   预览和收尾抛出 `EngineFault` 时，会话以其中的故障结束（如“GPU 识别服务未运行”）。
+- `refinement.py` 不属于任何后端：`TranscriptionManager` 收到最终文字后，设置了 `refine` 时先关闭识别会话、
+  整理文字，再交付。整理失败时返回原文，所以它不会让一次录音失败。
 - 所有后端只列在 `DoubaoMurmurApp.backends` 这一个元组里。每项是一个 `RecognitionBackend`：
   `id`（存进 `settings.json` 的 `recognition_backend`）、控制面板显示的名字、创建会话的函数，
   以及切换到别的后端或退出时释放模型、线程或连接的 `release`。控制面板的 **识别方式**
@@ -472,6 +493,7 @@ linux/
 │   ├── gpu_server.py        # GPU 识别服务（单独的 Python 3.12 + vLLM 环境中运行）
 │   ├── text.py              # 拼接识别文字（服务端也用）
 │   ├── recognition.py       # 识别会话接口
+│   ├── refinement.py        # 粘贴前用本机小模型整理文字
 │   ├── audio_capture.py     # 麦克风音频采集
 │   ├── transcription.py     # 录音状态机
 │   ├── params_store.py      # 凭证持久化
@@ -495,7 +517,7 @@ linux/
 
 ## 🔧 配置
 
-登录凭证存储在 `~/.config/doubao-murmur/asr_params.json`，录音方式和识别方式存储在
+登录凭证存储在 `~/.config/doubao-murmur/asr_params.json`，录音方式、识别方式和是否整理文字存储在
 `~/.config/doubao-murmur/settings.json`，本地识别模型位于
 `~/.local/share/doubao-murmur/models/`。
 

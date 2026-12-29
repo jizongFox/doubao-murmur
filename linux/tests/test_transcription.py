@@ -737,3 +737,88 @@ def test_only_failure_callback_ends_recording_and_sets_fault(monkeypatch):
     assert state.session_status.fault == SessionFault.RECOGNITION
     assert state.recording_state == RecordingState.IDLE
     backend.close.assert_called_once()
+
+
+@pytest.fixture
+def refining(recording):
+    """A recording that ended with text and waits for its refinement."""
+    manager, glib, clients = recording
+    requests = []
+    manager.refine = lambda text, done: requests.append((text, done))
+    manager.handle_start()
+    clients[-1].on_open()
+    clients[-1].on_result("那个那个原文")
+    glib.advance(0)
+    manager.handle_stop()
+    clients[-1].on_finish()
+    glib.advance(0)
+    return manager, glib, clients, requests
+
+
+def test_final_text_is_refined_once_before_pasting(refining):
+    manager, glib, clients, requests = refining
+    clients[-1].on_finish()  # Doubao may finish by event, close and timeout.
+    glib.advance(int(STOP_SAFETY_TIMEOUT * 1000))
+
+    (text, done), = requests
+    assert text == "那个那个原文"
+    assert manager.app_state.recording_state == RecordingState.STOPPING
+    assert manager.app_state.session_status.phase == ConnectionPhase.REFINING
+    manager.on_paste.assert_not_called()
+
+    done("原文")
+    manager.on_paste.assert_called_once_with("原文")
+    manager.on_overlay_hide.assert_called_once_with()
+    assert manager.app_state.recording_state == RecordingState.IDLE
+    assert manager.app_state.session_status == SessionStatus()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_refinement_finishing_after_cancel_is_ignored(refining, restart):
+    manager, _glib, _clients, requests = refining
+    manager.handle_cancel()
+    if restart:
+        manager.handle_start()
+    expected_state = manager.app_state.recording_state
+
+    requests[0][1]("迟到的文字")
+
+    manager.on_paste.assert_not_called()
+    manager.on_copy.assert_not_called()
+    assert manager.app_state.recording_state == expected_state
+
+
+def test_hotkey_does_not_start_a_recording_while_refining(refining):
+    manager, _glib, clients, requests = refining
+    manager.handle_toggle()
+
+    assert manager.app_state.recording_state == RecordingState.STOPPING
+    assert len(clients) == len(requests) == 1
+
+
+def test_microphone_stops_before_refining_when_the_service_ends_the_recording(recording):
+    manager, glib, clients = recording
+    manager.refine = Mock()
+    manager.handle_start()
+    clients[-1].on_open()
+    clients[-1].on_result("服务端先结束")
+    clients[-1].on_finish()
+    glib.advance(0)
+
+    manager.audio_capture.stop.assert_called_once_with()
+    clients[-1].disconnect.assert_called_once_with()
+    assert manager.app_state.recording_state == RecordingState.STOPPING
+
+
+def test_recording_without_text_is_not_refined(recording):
+    manager, glib, clients = recording
+    manager.refine = Mock()
+    manager.handle_start()
+    clients[-1].on_open()
+    glib.advance(0)
+    manager.handle_stop()
+    clients[-1].on_finish()
+    glib.advance(0)
+
+    manager.refine.assert_not_called()
+    assert manager.app_state.session_status.fault == SessionFault.NO_TEXT

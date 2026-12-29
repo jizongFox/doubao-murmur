@@ -1,4 +1,4 @@
-.PHONY: install run test clean deb flatpak-build flatpak-install local-model streaming-model gpu-env gpu-server
+.PHONY: install run test clean deb flatpak-build flatpak-install local-model streaming-model refine-model gpu-env gpu-server
 
 # Install Python dependencies
 install:
@@ -51,6 +51,29 @@ streaming-model:
 	cd "$(MODELS_DIR)/$(STREAMING_MODEL)" && rm -rf test_wavs \
 		encoder-epoch-99-avg-1.onnx joiner-epoch-99-avg-1.onnx decoder-epoch-99-avg-1.int8.onnx
 	curl -fL $(PUNCTUATION_URL)/$(PUNCTUATION_MODEL).tar.bz2 | tar xj -C "$(MODELS_DIR)"
+
+# Download the text cleanup model, "S1-mini" by "Superwhisper" tuned for Chinese
+# (1.5 GB), and convert it for llama.cpp (0.8 GB). Needs uv, which fetches a
+# temporary Python with PyTorch for the conversion.
+REFINE_MODEL_URL = https://huggingface.co/WIlfLin/S1-mini-Chinese/resolve/7e5ed8536e9e98fa025b895b87c42cb7e0eca023
+REFINE_MODEL_FILES = LICENSE NOTICE config.json generation_config.json tokenizer.json \
+	tokenizer_config.json chat_template.jinja model.safetensors
+LLAMA_CPP_URL = https://github.com/ggml-org/llama.cpp/archive/refs/tags/b8681.tar.gz
+
+refine-model:
+	mkdir -p "$(MODELS_DIR)"
+	set -e; work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; mkdir "$$work/llama" "$$work/S1-mini-Chinese"; \
+	curl -fL $(LLAMA_CPP_URL) | tar xz --strip-components=1 -C "$$work/llama"; \
+	for file in $(REFINE_MODEL_FILES); do \
+		curl -fL -o "$$work/S1-mini-Chinese/$$file" $(REFINE_MODEL_URL)/$$file; \
+	done; \
+	UV_TORCH_BACKEND=cpu uv run --no-project --python 3.12 --with torch --with 'transformers>=5' \
+		--with numpy --with sentencepiece --with "$$work/llama/gguf-py" \
+		python "$$work/llama/convert_hf_to_gguf.py" "$$work/S1-mini-Chinese" \
+		--outtype q8_0 --outfile "$$work/model.gguf"; \
+	cp "$$work/S1-mini-Chinese/LICENSE" "$(MODELS_DIR)/s1-mini-chinese-LICENSE"; \
+	cp "$$work/S1-mini-Chinese/NOTICE" "$(MODELS_DIR)/s1-mini-chinese-NOTICE"; \
+	mv "$$work/model.gguf" "$(MODELS_DIR)/s1-mini-chinese-q8_0.gguf"
 
 # GPU recognition (NVIDIA): Python 3.12 with qwen-asr[vllm] (~11 GB, needs uv)
 # and Qwen3-ASR 1.7B (~4.4 GB, in the Hugging Face cache). The .deb's user

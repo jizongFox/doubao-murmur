@@ -45,6 +45,8 @@ class TrayIcon:
         recognition_backends=(),  # (id, label) pairs
         recognition_backend=None,
         on_recognition_backend_changed=None,
+        refine_text=False,
+        on_refine_text_changed=None,  # (enabled: bool) -> bool, False refuses it
     ) -> None:
         self.app_state = app_state
         self._on_login_clicked = on_login_clicked
@@ -58,6 +60,8 @@ class TrayIcon:
         self._recognition_backends = recognition_backends
         self._recognition_backend = recognition_backend
         self._on_recognition_backend_changed = on_recognition_backend_changed
+        self._refine_text = refine_text
+        self._on_refine_text_changed = on_refine_text_changed
         self._sni: SniTray | None = None
         self._window: Gtk.Window | None = None
         self._status_label: Gtk.Label | None = None
@@ -211,6 +215,16 @@ class TrayIcon:
             button.connect("toggled", self._on_recognition_backend_toggled, backend_id)
             box.append(button)
 
+        if self._on_refine_text_changed:
+            # The model's license requires this name wherever it is used.
+            refine_button = Gtk.CheckButton(
+                label="粘贴前去掉口水话和重复（S1-mini by Superwhisper 中文版，离线）"
+            )
+            refine_button.set_margin_top(4)
+            refine_button.set_active(self._refine_text)
+            refine_button.connect("toggled", self._on_refine_text_toggled)
+            box.append(refine_button)
+
         if self._on_keyboard_clicked:
             keyboard_button = Gtk.Button(label="⌨ 软键盘")
             keyboard_button.connect(
@@ -275,6 +289,10 @@ class TrayIcon:
         self._recognition_backend = backend
         if self._on_recognition_backend_changed:
             self._on_recognition_backend_changed(backend)
+
+    def _on_refine_text_toggled(self, button) -> None:
+        if not self._on_refine_text_changed(button.get_active()):
+            button.set_active(False)
 
     def show_window(self) -> None:
         """Present the control window (tray click / app re-activation)."""

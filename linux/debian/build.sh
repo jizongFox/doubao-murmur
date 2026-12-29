@@ -54,7 +54,7 @@ Section: utils
 Priority: optional
 Homepage: https://github.com/jizongFox/doubao-murmur
 Depends: python3 (>= 3.11), python3-gi, python3-gi-cairo, gir1.2-gtk-4.0, gir1.2-webkit-6.0, python3-websockets, python3-sounddevice, python3-xlib, wl-clipboard, ydotool
-Recommends: xclip, xdotool, x11-utils
+Recommends: xclip, xdotool, x11-utils, llama.cpp-tools
 Description: Voice-to-text input using Doubao ASR
  Native Linux client with a global hotkey, recording overlay, clipboard copy,
  and automatic paste support for Wayland and X11 desktops.

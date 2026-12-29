@@ -33,6 +33,9 @@ class TranscriptionManager:
         self.on_paste = None  # (text: str) -> None
         self.on_copy = None  # (text: str) -> None, interrupted recording only
         self.on_cancel_enabled_changed = None  # (enabled: bool) -> None
+        # (text: str, done: (str) -> None) -> None; cleans the final text on
+        # another thread and calls done on GTK. None pastes it as recognized.
+        self.refine = None
 
     def handle_toggle(self) -> None:
         state = self.app_state.recording_state
@@ -144,9 +147,36 @@ class TranscriptionManager:
             self._show_notice(SessionFault.NO_TEXT)
             return
         logger.info("Recognition completed (state=%s)", self.app_state.recording_state.value)
+        if self.refine is None:
+            self._deliver(text)
+            return
+        # The session stays current so that cancelling still works, but it is
+        # closed: Doubao can report completion again after its first one.
+        session = self._session
+        self.audio_capture.stop()
+        self._close_session(session)
+        self._set_state(RecordingState.STOPPING)
+        self.app_state.session_status = SessionStatus(
+            phase=ConnectionPhase.REFINING, phase_since=time.monotonic()
+        )
+
+        def refined(text):
+            if self._session is session:
+                self._deliver(text)
+
+        self.refine(text, refined)
+
+    def _deliver(self, text: str) -> None:
         if self.on_paste:
             self.on_paste(text)
         self._reset_to_idle()
+
+    @staticmethod
+    def _close_session(session: RecognitionSession) -> None:
+        try:
+            session.close()
+        except Exception:
+            logger.exception("Recognition cleanup failed")
 
     def _release_session(self) -> None:
         # Invalidate callbacks before stopping the resources that emit them.
@@ -154,10 +184,7 @@ class TranscriptionManager:
         self._cancel_notice_timer()
         self.audio_capture.stop()
         if session is not None:
-            try:
-                session.close()
-            except Exception:
-                logger.exception("Recognition cleanup failed")
+            self._close_session(session)
         self._set_state(RecordingState.IDLE)
 
     def _reset_to_idle(self) -> None:

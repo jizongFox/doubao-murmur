@@ -99,6 +99,8 @@ def diagnostic_text(status: SessionStatus, now: float) -> str:
         return f"已连接 · 最近服务响应 {age_ms} ms 前"
     if status.phase == ConnectionPhase.RECOGNIZING:
         return f"正在本地识别 · 已等待 {elapsed} 秒"
+    if status.phase == ConnectionPhase.REFINING:
+        return f"正在整理文字 · 已等待 {elapsed} 秒"
     return ""
 
 

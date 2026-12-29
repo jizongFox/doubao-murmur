@@ -359,6 +359,14 @@ def test_previews_show_text_while_recording_and_final_text_replaces_them(recorde
     assert [seconds for seconds, _ in recorder.recognizer.decoded] == [2.0, 3.0, 3.0]
 
 
+def test_previews_drop_hesitations_too(recorder):
+    recorder.recognizer.texts = ["嗯，预览一"]
+    recorder.manager.handle_start()
+    recorder.speak(tone(2))
+    recorder.preview()
+    assert recorder.state.transcription_text == "预览一"
+
+
 def test_previews_wait_while_no_speech_is_heard(recorder):
     recorder.recognizer.texts = ["开始说话了"]
     recorder.manager.handle_start()
@@ -472,6 +480,34 @@ def test_app_records_locally_without_login_and_releases_model_on_switch(app_with
     app._show_login.assert_called_once_with()
     assert app.app_state.recording_state == RecordingState.IDLE
     assert app_module.QwenEngine.call_count == 1
+
+
+def test_refining_text_can_be_switched_on_only_when_available(app_with, monkeypatch):
+    monkeypatch.setattr(app_module.Gtk, "MessageDialog", Mock())
+    available = Mock(return_value=False)
+    monkeypatch.setattr(app_module.refinement, "is_available", available)
+    app = app_with(Settings(recognition_backend="local"))
+    switch = app_module.TrayIcon.call_args.kwargs["on_refine_text_changed"]
+
+    assert switch(True) is False
+    app_module.Gtk.MessageDialog.assert_called_once()
+    assert app.transcription_manager.refine is None
+    assert load_settings().refine_text is False
+
+    available.return_value = True
+    assert switch(True) is True
+    assert app.transcription_manager.refine is app_module.refinement.refine_text
+    assert load_settings() == Settings(recognition_backend="local", refine_text=True)
+
+    assert switch(False) is True
+    assert app.transcription_manager.refine is None
+
+
+def test_saved_refinement_choice_applies_at_startup(app_with):
+    app = app_with(Settings(recognition_backend="local", refine_text=True))
+
+    assert app_module.TrayIcon.call_args.kwargs["refine_text"] is True
+    assert app.transcription_manager.refine is app_module.refinement.refine_text
 
 
 def test_unknown_saved_backend_falls_back_to_doubao_login(app_with):

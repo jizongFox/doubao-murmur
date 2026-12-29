@@ -13,6 +13,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gio, Gtk
 
+from doubao_murmur import refinement
 from doubao_murmur.app_state import AppState, LoginStatus
 from doubao_murmur.config import (
     RECOGNITION_BACKEND_DOUBAO,
@@ -121,6 +122,7 @@ class DoubaoMurmurApp(Gtk.Application):
             self._on_cancel_enabled_changed
         )
         self.overlay.on_cancel = self.transcription_manager.handle_cancel
+        self._apply_refinement()
 
         # 4. Create hotkey manager
         self.hotkey_manager = HotkeyManager(self.settings.recording_mode)
@@ -170,6 +172,8 @@ class DoubaoMurmurApp(Gtk.Application):
             recognition_backends=[(b.id, b.label) for b in self.backends],
             recognition_backend=self._selected_backend().id,
             on_recognition_backend_changed=self._set_recognition_backend,
+            refine_text=self.settings.refine_text,
+            on_refine_text_changed=self._set_refine_text,
         )
         # Pop up only when user action is required: Doubao selected, not logged in.
         self.tray_icon.start(show_window=(
@@ -228,6 +232,33 @@ class DoubaoMurmurApp(Gtk.Application):
         self._update_settings(recognition_backend=backend_id)
         if self._selected_backend() is not previous:
             previous.release()
+
+    def _set_refine_text(self, enabled: bool) -> bool:
+        if enabled and not refinement.is_available():
+            dialog = Gtk.MessageDialog(
+                transient_for=None,
+                modal=True,
+                message_type=Gtk.MessageType.ERROR,
+                buttons=Gtk.ButtonsType.OK,
+                text="整理文字不可用",
+            )
+            dialog.set_property(
+                "secondary-text",
+                "需要 llama.cpp 和整理模型：\n"
+                "sudo apt install llama.cpp-tools\n"
+                "在源码的 linux 目录运行 make refine-model",
+            )
+            dialog.connect("response", lambda d, _: d.destroy())
+            dialog.present()
+            return False
+        self._update_settings(refine_text=enabled)
+        self._apply_refinement()
+        return True
+
+    def _apply_refinement(self) -> None:
+        self.transcription_manager.refine = (
+            refinement.refine_text if self.settings.refine_text else None
+        )
 
     def _update_settings(self, **changes) -> None:
         self.settings = replace(self.settings, **changes)
