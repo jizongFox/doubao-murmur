@@ -235,7 +235,7 @@ Steam 注入的按键和物理键盘都能识别，无需额外权限。
 | 停止后出结果 | 通常 1–2 秒 | 几乎立即 |
 | 说话期间 CPU | 约 2.5 核 | 约 0.05 核 |
 | 内存 | 约 1.9 GB | 约 0.4 GB |
-| 模型下载 | 约 900 MB（`make local-model`） | 约 550 MB，留存约 270 MB（`make streaming-model`） |
+| 模型下载 | 约 950 MB（`make local-model`） | 约 550 MB，留存约 270 MB（`make streaming-model`） |
 
 （参考：Intel Core Ultra 9 275HX。）
 
@@ -260,7 +260,8 @@ Steam 注入的按键和物理键盘都能识别，无需额外权限。
    和 [语音检测模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx)
    `silero_vad.onnx`；流式需要
    [流式识别模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20.tar.bz2)
-   和 [标点模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8.tar.bz2)。
+   和 [标点模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8.tar.bz2)；
+   千问也用这个标点模型修正分段处的句号，没有时照常识别，只是分段处会多出句号。
 3. 在控制面板的 **识别方式** 中选择要用的本地识别。
 
 流式识别边听边写，说话停顿约 1.2 秒时给这句补上标点；英文按小写输出（单个字母除外），
@@ -269,8 +270,9 @@ Steam 注入的按键和物理键盘都能识别，无需额外权限。
 千问识别的快捷键和粘贴与在线识别相同，区别如下：
 
 - 说话时悬浮条约每 1–1.5 秒刷新一次文字。每次刷新都重新识别还没定稿的最后几秒，所以比豆包慢，
-  末尾的字可能被修正；录音每满约 6 秒在停顿处定稿一段。模型会给每段末尾加标点，
-  长时间不停顿地连续说话时，分段处可能多出一个句号。
+  末尾的字可能被修正；录音每满约 6 秒在停顿处定稿一段。模型会给每段末尾加句号，
+  所以分段处的句号由标点模型复查：不是句末就改成逗号（只改两个汉字之间的句号）。
+- 最终文字会去掉“嗯”“呃”；整段只说了“嗯”时保留。
 - 停止录音后只需识别最后一段，通常 1–2 秒内出最终结果，期间状态栏显示“正在本地识别”。
 - 首次录音时模型在后台加载（约 2 秒），与说话同时进行。
 - 最近 1.5 秒没有人声时暂停刷新。Steam Deck 等较慢的 CPU 刷新会明显更慢。

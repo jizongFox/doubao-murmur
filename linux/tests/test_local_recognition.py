@@ -1,6 +1,7 @@
 """Local recognition with a scripted recognizer instead of sherpa-onnx."""
 
 import array
+import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -113,13 +114,15 @@ def recorder(monkeypatch):
     audio = Mock()
     monkeypatch.setattr(transcription, "AudioCapture", lambda: audio)
     recognizer = FakeRecognizer()
+    punctuation = Mock()
+    punctuation.add_punctuation.side_effect = lambda text: text  # hears no sentence end
     loads, load_failures = [], []
 
     def create_models():
         loads.append(recognizer)
         if load_failures:
             raise load_failures.pop(0)
-        return recognizer, FakeVad()
+        return recognizer, FakeVad(), punctuation
 
     monkeypatch.setattr(qwen, "_create_models", create_models)
     engine = qwen.QwenEngine()
@@ -273,13 +276,68 @@ def test_long_recording_skips_chunks_without_speech(recorder):
 
 
 @pytest.mark.parametrize("texts, expected", [
-    (["第一段。", "第二段"], "第一段。第二段"),
+    (["交给豆包进行一个。", "远端的整理。"], "交给豆包进行一个，远端的整理。"),
     (["First part.", "second part"], "First part. second part"),
     (["English ends", "中文开头"], "English ends中文开头"),
 ])
 def test_long_recording_joins_chunk_transcripts(recorder, texts, expected):
     recorder.recognizer.texts = list(texts)
     record(recorder, tone(qwen.CHUNK_SECONDS + 2))
+
+    recorder.manager.on_paste.assert_called_once_with(expected)
+
+
+@pytest.mark.parametrize("left, right, heard, expected", [
+    ("今天很忙。", "明天再说。", "今天很忙，明天再说。", "今天很忙，明天再说。"),
+    ("已经做完了。", "你可以测试。", "已经做完了。你可以测试。", "已经做完了。你可以测试。"),
+    ("能看一下吗。", "有点奇怪。", "能看一下吗？有点奇怪。", "能看一下吗。有点奇怪。"),
+    # Without any mark, two dictated numbers would run together.
+    ("号码七五五七。", "一三五八。", "号码七五五七一三五八。", "号码七五五七，一三五八。"),
+    # The model spaces out Latin text; only its mark at the cut is used.
+    ("用 Qwen3-ASR 识别。", "然后整理。", "用Qwen3 ASR识别，然后整理。", "用 Qwen3-ASR 识别，然后整理。"),
+])
+def test_punctuation_model_decides_whether_a_full_stop_at_a_cut_stays(left, right, heard, expected):
+    punctuation = Mock()
+    punctuation.add_punctuation.return_value = heard
+    assert qwen._join_chunks(left, right, punctuation) == expected
+
+
+@pytest.mark.parametrize("left, right, expected", [
+    ("错误率是 3.5%。", "文档里写了。", "错误率是 3.5%。文档里写了。"),
+    ("已经写了。", "README 里有。", "已经写了。README 里有。"),
+    ("能看一下吗？", "有点奇怪。", "能看一下吗？有点奇怪。"),
+    ("。", "第一段。", "。第一段。"),
+    ("", "第一段。", "第一段。"),
+    ("第一段。", "", "第一段。"),
+])
+def test_other_chunk_ends_are_joined_unchanged(left, right, expected):
+    punctuation = Mock()
+    assert qwen._join_chunks(left, right, punctuation) == expected
+    punctuation.add_punctuation.assert_not_called()
+
+
+def test_full_stops_stay_when_the_punctuation_model_is_missing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", Mock())
+    monkeypatch.setattr(qwen, "load_punctuation", Mock(side_effect=RuntimeError("no file")))
+
+    _recognizer, _vad, punctuation = qwen._create_models()
+
+    assert punctuation is None
+    assert qwen._join_chunks("第一段。", "第二段。", punctuation) == "第一段。第二段。"
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("嗯，把语音识别出来。", "把语音识别出来。"),
+    ("照顾好各种呃，不合适的情况。", "照顾好各种不合适的情况。"),
+    ("我想，嗯，去看看。", "我想，去看看。"),
+    ("好了嗯。", "好了。"),
+    ("是吗？嗯。", "是吗？"),
+    ("嗯。", "嗯。"),
+    ("嗯？", "嗯？"),
+])
+def test_final_text_drops_hesitations_unless_nothing_else_was_said(recorder, text, expected):
+    recorder.recognizer.texts = [text]
+    record(recorder, tone(1))
 
     recorder.manager.on_paste.assert_called_once_with(expected)
 

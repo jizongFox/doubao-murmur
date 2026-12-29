@@ -16,13 +16,12 @@ import time
 from dataclasses import dataclass
 
 from doubao_murmur.config import AUDIO_SAMPLE_RATE
-from doubao_murmur.local_recognition import ModelEngine, floats, models_dir
+from doubao_murmur.local_recognition import ModelEngine, floats, load_punctuation, models_dir
 from doubao_murmur.text import join_text
 
 logger = logging.getLogger(__name__)
 
 MODEL_NAME = "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
-PUNCTUATION_MODEL = "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8"
 NUM_THREADS = 1  # about 25 times faster than real time
 
 # The model emits the last words only once audio after them arrives.
@@ -49,13 +48,7 @@ def _create_models():
         decoding_method="greedy_search",
         enable_endpoint_detection=True,  # a 1.2 s pause after speech ends a sentence
     )
-    punctuation = sherpa_onnx.OfflinePunctuation(sherpa_onnx.OfflinePunctuationConfig(
-        model=sherpa_onnx.OfflinePunctuationModelConfig(
-            ct_transformer=str(models_dir() / PUNCTUATION_MODEL / "model.int8.onnx"),
-            num_threads=1,
-        )
-    ))
-    return recognizer, punctuation
+    return recognizer, load_punctuation()
 
 
 def _tidy(text: str) -> str:

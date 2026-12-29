@@ -3,7 +3,8 @@
 Qwen3-ASR only recognizes complete clips. While the user speaks, audio is
 made final in chunks of at most CHUNK_SECONDS, and the unfinished rest is
 recognized again for each preview. Chunks in which Silero VAD hears no
-speech are skipped.
+speech are skipped. The model ends every chunk like a sentence, so a
+punctuation model decides whether a full stop at a cut stays.
 """
 
 from __future__ import annotations
@@ -15,7 +16,9 @@ import time
 from dataclasses import dataclass
 
 from doubao_murmur.config import AUDIO_SAMPLE_RATE
-from doubao_murmur.local_recognition import ModelEngine, floats, models_dir, samples
+from doubao_murmur.local_recognition import (
+    ModelEngine, floats, load_punctuation, models_dir, samples,
+)
 from doubao_murmur.text import join_text
 
 logger = logging.getLogger(__name__)
@@ -58,9 +61,15 @@ _RECENT_BYTES = 15 * _FRAME_BYTES  # previews wait while the last 1.5 s has no s
 # going with an invented sentence. Nothing after a special token is speech.
 _SPECIAL_TOKEN = re.compile(r"<\|[^|]*\|>")
 
+_JOIN_CONTEXT = 30  # characters on each side of a cut shown to the punctuation model
+_HESITATION = re.compile(r"([，、]?)[嗯呃]+([，、。]?)")
+
 
 def _create_models():
-    """Return the recognizer and voice activity detector."""
+    """Return the recognizer, voice activity detector and punctuation model.
+
+    The punctuation model is None when it is not downloaded.
+    """
     # sherpa-onnx raises (rather than exits) for missing or corrupt model files.
     import sherpa_onnx
 
@@ -80,7 +89,57 @@ def _create_models():
     config.silero_vad.min_speech_duration = VAD_MIN_SPEECH_SECONDS
     config.silero_vad.window_size = _VAD_WINDOW
     config.sample_rate = AUDIO_SAMPLE_RATE
-    return recognizer, sherpa_onnx.VoiceActivityDetector(config)
+    vad = sherpa_onnx.VoiceActivityDetector(config)
+    try:
+        punctuation = load_punctuation()
+    except RuntimeError as error:
+        logger.warning("Full stops at chunk cuts are kept, no punctuation model: %s", error)
+        punctuation = None
+    return recognizer, vad, punctuation
+
+
+def _is_han(char: str) -> bool:
+    return "\u4e00" <= char <= "\u9fff"
+
+
+def _join_chunks(left: str, right: str, punctuation) -> str:
+    """Join chunk transcripts; a full stop that only marks the cut becomes a comma.
+
+    Only a full stop between two Han characters is reconsidered. The model
+    never rewrites the text itself: it would turn "1.7B" into "1 . 7B". Some
+    mark always stays: where the model wanted none, dropping the full stop
+    ran two dictated phone numbers together.
+    """
+    if (punctuation is None or not left.endswith("。") or not right
+            or not _is_han(left[-2:-1]) or not _is_han(right[0])):
+        return join_text(left, right)
+    before = "".join(filter(str.isalnum, left[-_JOIN_CONTEXT:]))
+    after = "".join(filter(str.isalnum, right[:_JOIN_CONTEXT]))
+    mark = _char_after(punctuation.add_punctuation(before + after), len(before))
+    return left[:-1] + ("。" if mark in ("。", "？", "！") else "，") + right
+
+
+def _char_after(text: str, count: int) -> str:
+    """Return the character that follows the first `count` letters of text."""
+    for char in text:
+        if count == 0:
+            return char
+        count -= char.isalnum()
+    return ""
+
+
+def _drop_hesitations(text: str) -> str:
+    """Remove "嗯" and "呃", unless nothing else was said."""
+    def replace(match):
+        before, after = match.groups()
+        if before:
+            return after or before
+        # "好了嗯。" still ends a sentence; "嗯。" on its own does not.
+        previous = text[match.start() - 1:match.start()]
+        return after if after == "。" and previous.isalnum() else ""
+
+    cleaned = _HESITATION.sub(replace, text).strip()
+    return cleaned if any(map(str.isalnum, cleaned)) else text
 
 
 def _find_cut(pcm: bytes) -> int:
@@ -130,12 +189,13 @@ class QwenEngine(ModelEngine):
     PREVIEW_INTERVAL_MS = 250
     _recognizer = None
     _vad = None
+    _punctuation = None
 
     def new_progress(self) -> _Progress:
         return _Progress()
 
     def _load_models(self) -> None:
-        self._recognizer, self._vad = _create_models()
+        self._recognizer, self._vad, self._punctuation = _create_models()
 
     def _preview(self, progress: _Progress, pcm: bytes, stop: threading.Event) -> str | None:
         recent = pcm[max(progress.committed, len(pcm) - _RECENT_BYTES):]
@@ -143,7 +203,7 @@ class QwenEngine(ModelEngine):
             return None
         progress.previewed = len(pcm)
         self._commit_chunks(progress, pcm, stop)
-        return join_text(progress.text, self._recognize(pcm[progress.committed:]))
+        return self._join(progress.text, self._recognize(pcm[progress.committed:]))
 
     def _finish(self, progress: _Progress, pcm: bytes, stop: threading.Event) -> str:
         started = time.monotonic()
@@ -151,7 +211,9 @@ class QwenEngine(ModelEngine):
         self._commit_chunks(progress, pcm, stop)
         if stop.is_set():
             return ""
-        text = join_text(progress.text, self._recognize(pcm[progress.committed:]))
+        text = _drop_hesitations(
+            self._join(progress.text, self._recognize(pcm[progress.committed:]))
+        )
         logger.info(
             "Local ASR finished %.1f s of audio: %.1f s left after input ended took %.1f s",
             len(pcm) / (AUDIO_SAMPLE_RATE * 2), pending / (AUDIO_SAMPLE_RATE * 2),
@@ -164,8 +226,11 @@ class QwenEngine(ModelEngine):
         while len(pcm) - progress.committed > _CHUNK_BYTES and not stop.is_set():
             pending = pcm[progress.committed:]
             cut = _find_cut(pending)
-            progress.text = join_text(progress.text, self._recognize(pending[:cut]))
+            progress.text = self._join(progress.text, self._recognize(pending[:cut]))
             progress.committed += cut
+
+    def _join(self, left: str, right: str) -> str:
+        return _join_chunks(left, right, self._punctuation)
 
     def _recognize(self, pcm: bytes) -> str:
         if not _has_speech(self._vad, pcm):
