@@ -24,10 +24,24 @@ from doubao_murmur.session_status import ConnectionPhase, SessionFault, SessionS
 
 logger = logging.getLogger(__name__)
 
+PUNCTUATION_MODEL = "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8"
+
 
 def models_dir() -> Path:
     data_home = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
     return Path(data_home) / CONFIG_DIR_NAME / "models"
+
+
+def load_punctuation():
+    """Return the punctuation model; raise RuntimeError when its file is missing."""
+    import sherpa_onnx
+
+    return sherpa_onnx.OfflinePunctuation(sherpa_onnx.OfflinePunctuationConfig(
+        model=sherpa_onnx.OfflinePunctuationModelConfig(
+            ct_transformer=str(models_dir() / PUNCTUATION_MODEL / "model.int8.onnx"),
+            num_threads=1,
+        )
+    ))
 
 
 def samples(pcm: bytes) -> array.array:

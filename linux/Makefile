@@ -27,22 +27,23 @@ flatpak-build:
 flatpak-install:
 	$(FLATPAK_BUILDER) --force-clean --user --install build-dir flatpak/com.doubao.Murmur.yml
 
-# Download the local recognition and voice activity models (~900 MB). For
+# Download the local recognition, voice activity and punctuation models (~950 MB). For
 # Flatpak, pass MODELS_DIR=$HOME/.var/app/com.doubao.Murmur/data/doubao-murmur/models
 LOCAL_MODEL = sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25
 MODELS_URL = https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
+PUNCTUATION_MODEL = sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8
+PUNCTUATION_URL = https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models
 MODELS_DIR ?= $(or $(XDG_DATA_HOME),$(HOME)/.local/share)/doubao-murmur/models
 
 local-model:
 	mkdir -p "$(MODELS_DIR)"
 	curl -fL -o "$(MODELS_DIR)/silero_vad.onnx" $(MODELS_URL)/silero_vad.onnx
 	curl -fL $(MODELS_URL)/$(LOCAL_MODEL).tar.bz2 | tar xj -C "$(MODELS_DIR)"
+	curl -fL $(PUNCTUATION_URL)/$(PUNCTUATION_MODEL).tar.bz2 | tar xj -C "$(MODELS_DIR)"
 
 # Download the streaming recognition and punctuation models (~550 MB); the
 # unused fp32 copies are removed afterwards, leaving ~270 MB.
 STREAMING_MODEL = sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20
-PUNCTUATION_MODEL = sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8
-PUNCTUATION_URL = https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models
 
 streaming-model:
 	mkdir -p "$(MODELS_DIR)"
