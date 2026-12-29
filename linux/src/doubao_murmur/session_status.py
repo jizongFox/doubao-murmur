@@ -15,6 +15,7 @@ class ConnectionPhase(Enum):
     CONNECTING = "connecting"
     CONNECTED = "connected"
     RECOGNIZING = "recognizing"
+    REFINING = "refining"
     CLOSED = "closed"
 
 

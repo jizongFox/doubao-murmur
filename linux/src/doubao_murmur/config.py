@@ -73,6 +73,7 @@ class Settings:
 
     recording_mode: str = RECORDING_MODE_TOGGLE
     recognition_backend: str = RECOGNITION_BACKEND_DOUBAO
+    refine_text: bool = False
 
 
 def gpu_server_socket() -> Path:
@@ -120,6 +121,7 @@ def load_settings() -> Settings:
         data = json.loads(path.read_text(encoding="utf-8"))
         mode = data.get("recording_mode")
         backend = data.get("recognition_backend")
+        refine_text = data.get("refine_text")
     except (OSError, ValueError, AttributeError) as e:
         logger.warning("Could not load settings: %s", e)
         return Settings()
@@ -128,6 +130,7 @@ def load_settings() -> Settings:
         recognition_backend=(
             backend if isinstance(backend, str) else RECOGNITION_BACKEND_DOUBAO
         ),
+        refine_text=refine_text is True,
     )
 
 

@@ -203,7 +203,9 @@ class QwenEngine(ModelEngine):
             return None
         progress.previewed = len(pcm)
         self._commit_chunks(progress, pcm, stop)
-        return self._join(progress.text, self._recognize(pcm[progress.committed:]))
+        return _drop_hesitations(
+            self._join(progress.text, self._recognize(pcm[progress.committed:]))
+        )
 
     def _finish(self, progress: _Progress, pcm: bytes, stop: threading.Event) -> str:
         started = time.monotonic()

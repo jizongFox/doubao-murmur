@@ -60,12 +60,12 @@ def test_settings_default_and_persist_together(tmp_path, monkeypatch):
     assert load_settings() == Settings(RECORDING_MODE_TOGGLE, RECOGNITION_BACKEND_DOUBAO)
 
     # Backend ids belong to the app; settings keep any name, even an unknown one.
-    save_settings(Settings(RECORDING_MODE_HOLD, "some-backend"))
-    assert load_settings() == Settings(RECORDING_MODE_HOLD, "some-backend")
+    save_settings(Settings(RECORDING_MODE_HOLD, "some-backend", refine_text=True))
+    assert load_settings() == Settings(RECORDING_MODE_HOLD, "some-backend", refine_text=True)
 
 
 @pytest.mark.parametrize("content", [
-    '{"recording_mode": "unknown", "recognition_backend": 3}', "[]", "{",
+    '{"recording_mode": "unknown", "recognition_backend": 3, "refine_text": "yes"}', "[]", "{",
 ])
 def test_invalid_settings_fall_back_to_defaults(tmp_path, monkeypatch, content):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
